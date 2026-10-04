@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 from sklearn.base import is_regressor
+from sklearn.exceptions import ConvergenceWarning
 
 from groupard import GroupARDRegression
 
@@ -36,8 +37,15 @@ def test_pruning_on_final_iteration_does_not_crash(max_iter):
     X = rng.randn(30, 15)
     y = X[:, :3] @ rng.randn(3) + rng.randn(30)
     est = GroupARDRegression(prior="ARD", max_iter=max_iter).fit(X, y)
-    n_zero = np.sum(est.coef_ == 0.0)
-    assert 0 < n_zero < X.shape[1]
+    act = est.active_mask_
+    assert 0 < act.sum() < X.shape[1]
+    assert np.all(est.coef_[~act] == 0.0)
+    # The outputs must be the posterior for the final active set and precisions.
+    Xa = X[:, act] - X[:, act].mean(axis=0)
+    sigma = np.linalg.inv(est.alpha_ * Xa.T @ Xa + np.diag(est.lambda_[act]))
+    assert est.sigma_.shape == (act.sum(), act.sum())
+    assert_allclose(est.sigma_, sigma, rtol=1e-8, atol=1e-12)
+    assert_allclose(est.coef_[act], est.alpha_ * sigma @ Xa.T @ (y - y.mean()), rtol=1e-8)
 
 
 @unfixed("R2/C2 stale posterior")
@@ -177,3 +185,29 @@ def test_reordered_dataframe_columns_raise():
     assert list(est.feature_names_in_) == columns
     with pytest.raises(ValueError, match="feature names"):
         est.predict(pd.DataFrame(X, columns=columns[::-1]))
+
+
+@unfixed("R10 silent non-convergence")
+def test_warns_when_max_iter_is_reached():
+    X, y = _data()
+    with pytest.warns(ConvergenceWarning):
+        GroupARDRegression(prior="ARD", max_iter=1).fit(X, y)
+
+
+@unfixed("R12 predictive standard deviation")
+def test_predict_return_std():
+    X, y = _data()
+    est = GroupARDRegression(prior="ARD").fit(X, y)
+    y_mean, y_std = est.predict(X[:5], return_std=True)
+    assert_allclose(y_mean, est.predict(X[:5]))
+    assert y_std.shape == (5,)
+    assert np.all(y_std >= 1.0 / np.sqrt(est.alpha_))
+
+
+@unfixed("D4 default groups")
+def test_default_groups_are_one_per_feature():
+    X, y = _data()
+    est = GroupARDRegression().fit(X, y)
+    ard = GroupARDRegression(prior="ARD").fit(X, y)
+    assert_allclose(est.groups_, np.arange(X.shape[1]))
+    assert_allclose(est.coef_, ard.coef_)

@@ -18,10 +18,10 @@ status=0
 
 for entry in "${MATRIX[@]}"; do
   read -r py sk res <<<"$entry"
-  env="$tmp/py$py-sk$sk"
+  env="$tmp/py$py-sk$sk-$res"
   echo "=== Python $py, scikit-learn $sk ($res)"
   uv venv -q --python "$py" "$env" &&
-    VIRTUAL_ENV="$env" uv pip install -q --resolution "$res" -e "$root" \
+    VIRTUAL_ENV="$env" uv pip install -q --resolution "$res" -e "$root" -r "$root/pyproject.toml" \
       "scikit-learn==$sk" "pytest>=8.4.2" "pandas>=2.3.3" &&
     (cd "$root" && MPLBACKEND=Agg PYTHONDONTWRITEBYTECODE=1 \
       "$env/bin/python" -m pytest -q -p no:cacheprovider "$@") || status=1

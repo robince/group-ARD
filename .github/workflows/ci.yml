@@ -28,7 +28,9 @@ jobs:
       - name: Install
         run: |
           uv venv --python ${{ matrix.python }}
-          uv pip install --resolution ${{ matrix.resolution }} -e . \
+          # -r pyproject.toml makes the package's own dependencies direct
+          # requirements, so lowest-direct also tests their minimum versions.
+          uv pip install --resolution ${{ matrix.resolution }} -e . -r pyproject.toml \
             "scikit-learn==${{ matrix.sklearn }}" "pytest>=8.4.2" "pandas>=2.3.3"
       - name: Test
         env:
