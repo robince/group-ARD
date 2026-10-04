@@ -118,13 +118,15 @@ def test_sets_n_features_in():
 
 
 @xfail_unfixed
-def test_badly_scaled_predictive_feature_is_kept():
-    # C7: pinvh's relative cutoff discarded a predictive feature on a small scale.
-    X, y = _data(seed=4)
-    ref = GroupARDRegression(prior="ARD").fit(X, y)
-    scale = 1e-6
-    X_scaled = X.copy()
-    X_scaled[:, 0] *= scale
-    est = GroupARDRegression(prior="ARD").fit(X_scaled, y)
-    assert est.coef_[0] != 0.0
-    assert_allclose(est.coef_[0] * scale, ref.coef_[0], rtol=1e-4)
+def test_badly_scaled_feature_does_not_remove_others():
+    # C7: pinvh's relative eigenvalue cutoff discarded well-scaled predictive
+    # features when one column was on a much smaller scale. With flat hyperpriors
+    # the fit should be equivariant to rescaling a column.
+    rng = np.random.RandomState(5)
+    X = rng.randn(100, 3)
+    y = X @ np.array([1.0, -1.0, 0.5]) + 0.1 * rng.randn(100)
+    scales = np.array([1e-8, 1.0, 1.0])
+    kw = dict(prior="ARD", lambda_1=0.0, lambda_2=0.0, tol=1e-12, max_iter=500)
+    ref = GroupARDRegression(**kw).fit(X, y)
+    est = GroupARDRegression(**kw).fit(X * scales, y)
+    assert_allclose(est.coef_ * scales, ref.coef_, rtol=1e-6)
