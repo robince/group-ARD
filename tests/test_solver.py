@@ -4,6 +4,7 @@ import warnings
 
 import numpy as np
 import pytest
+import sklearn
 from numpy.testing import assert_allclose
 from sklearn.linear_model import ARDRegression, BayesianRidge
 
@@ -11,6 +12,7 @@ import groupard._solver as solver_module
 from groupard import IterationState, fit_group_ard
 
 EPS = np.finfo(np.float64).eps
+SKLEARN_VERSION = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
 
 
 def _centred_problem(n_samples, n_features, n_informative=3, seed=0, noise=0.5):
@@ -405,7 +407,13 @@ def test_single_group_without_pruning_matches_bayesian_ridge(shape, max_iter):
     assert_allclose(res.coef, br.coef_, rtol=1e-9, atol=1e-12)
     assert_allclose(res.alpha, br.alpha_, rtol=1e-9)
     assert_allclose(res.group_lambda[0], br.lambda_, rtol=1e-9)
-    assert_allclose(res.sigma, br.sigma_, rtol=1e-9, atol=1e-14)
+    br_sigma, sigma_atol = br.sigma_, 1e-14
+    if SKLEARN_VERSION < (1, 7) and shape[0] < shape[1]:
+        # BayesianRidge's sigma_ was wrong for n < p before 1.7; invert directly
+        # (badly conditioned, so the tolerance is relative to the largest entry).
+        br_sigma = np.linalg.inv(br.alpha_ * X.T @ X + br.lambda_ * np.eye(shape[1]))
+        sigma_atol = 1e-8 * np.abs(br_sigma).max()
+    assert_allclose(res.sigma, br_sigma, rtol=1e-9, atol=sigma_atol)
     # BayesianRidge's last score pairs the previous iteration's coef_ with the
     # final residual, so only the per-iteration scores are compared.
     assert_allclose(res.scores[:-1], br.scores_[:-1], rtol=1e-9)

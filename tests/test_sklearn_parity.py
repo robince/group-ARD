@@ -45,7 +45,17 @@ def test_ridge_prior_matches_bayesian_ridge(max_iter, fit_intercept, weighted, s
     assert_allclose(est.intercept_, ref.intercept_, rtol=1e-8, atol=1e-10)
     assert_allclose(est.alpha_, ref.alpha_, rtol=1e-8)
     assert_allclose(est.lambda_, ref.lambda_, rtol=1e-8)
-    assert_allclose(est.sigma_, ref.sigma_, rtol=1e-8, atol=1e-13)
+    ref_sigma, sigma_atol = ref.sigma_, 1e-13
+    if SKLEARN_VERSION < (1, 7) and shape[0] < shape[1]:
+        # BayesianRidge's sigma_ was wrong for n < p before 1.7; use the posterior
+        # covariance under its fitted hyperparameters instead. The matrix being
+        # inverted is badly conditioned here, so the tolerance is relative to
+        # the largest entry.
+        assert sw is None
+        Xc = X - ref.X_offset_
+        ref_sigma = np.linalg.inv(ref.alpha_ * Xc.T @ Xc + ref.lambda_ * np.eye(shape[1]))
+        sigma_atol = 1e-8 * np.abs(ref_sigma).max()
+    assert_allclose(est.sigma_, ref_sigma, rtol=1e-8, atol=sigma_atol)
     # BayesianRidge's final score pairs the previous coef_ with the new residual.
     assert_allclose(est.scores_[:-1], ref.scores_[:-1], rtol=1e-8)
     X_test = X[:5] + 1.0
@@ -55,7 +65,7 @@ def test_ridge_prior_matches_bayesian_ridge(max_iter, fit_intercept, weighted, s
     # Before 1.9, BayesianRidge did not centre X for return_std; compare with
     # the centred formula on its fitted posterior, and directly from 1.9 on.
     Xc = X_test - ref.X_offset_
-    expected = np.sqrt(1 / ref.alpha_ + np.einsum("ij,jk,ik->i", Xc, ref.sigma_, Xc))
+    expected = np.sqrt(1 / ref.alpha_ + np.einsum("ij,jk,ik->i", Xc, ref_sigma, Xc))
     assert_allclose(std, expected, rtol=1e-8)
     if SKLEARN_VERSION >= (1, 9):
         assert_allclose(std, ref_std, rtol=1e-8)

@@ -1,11 +1,13 @@
 [project]
 name = "group-ard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Scikit-learn compatible implementation of Group Automatic Relevance Determination (GroupARD) regression."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "scikit-learn>=1.7.2",
+    "numpy>=1.22.4",
+    "scipy>=1.8",
+    "scikit-learn>=1.6",
 ]
 
 [dependency-groups]
