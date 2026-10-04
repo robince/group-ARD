@@ -8,6 +8,18 @@ hyperparameters are estimated by MacKay's fixed-point updates of the evidence.
 
 ``fit_group_ard`` expects data that are already centred and weighted; the
 ``GroupARDRegression`` estimator does that preprocessing.
+
+Numerical approach
+------------------
+With ``D = diag(lambda_{g(j)})`` over the active features and ``Z = X D^{-1/2}``,
+the posterior covariance is ``D^{-1/2} (I + alpha Z'Z)^{-1} D^{-1/2}``. The
+matrix ``I + alpha Z'Z`` (primal form, size ``k``) or ``I + alpha Z Z'`` (dual
+form, size ``n``) has every eigenvalue at least 1, so its Cholesky factor is
+accurate while its largest eigenvalue ``1 + t`` is moderate; ``t`` is bounded by
+the trace of ``alpha Z'Z`` and, more tightly, by the largest absolute row sum. When ``t`` is large the identity term is swamped in floating point,
+so the posterior is computed from a singular value decomposition of ``Z``
+instead, which keeps the identity exact. The final posterior, which gives the
+returned covariance, uses a stricter bound than the iterations.
 """
 
 from __future__ import annotations
@@ -16,13 +28,23 @@ from dataclasses import dataclass
 from typing import Callable, Literal
 
 import numpy as np
-from scipy.linalg import cho_solve, cholesky, solve_triangular
+from scipy.linalg import LinAlgError, cho_solve, cholesky, solve_triangular, svd
 
 __all__ = ["GroupARDResult", "IterationState", "fit_group_ard"]
+
+_EPS = np.finfo(np.float64).eps
 
 # Below this fraction of y'y, the residual sum of squares computed from the Gram
 # matrix loses too much precision to cancellation; it is then computed directly.
 _RSS_CANCELLATION_RATIO = 1e-6
+
+# Bounds on t, the largest eigenvalue of alpha Z'Z, above which the SVD-based
+# computation replaces Cholesky. The relative error of the smallest posterior variances from Cholesky
+# is about eps * t. During iterations the updates need only gamma (computed
+# without cancellation), the mean and the residual, so up to ~1e-6 is accepted;
+# the returned covariance must keep at least half the significant digits.
+_SVD_THRESHOLD_ITER = 1e-6 / _EPS
+_SVD_THRESHOLD_FINAL = 1.0 / np.sqrt(_EPS)
 
 
 @dataclass(frozen=True)
@@ -35,7 +57,7 @@ class GroupARDResult:
         Posterior mean of the weights. Pruned features are exactly zero.
     group_lambda : ndarray of shape (n_groups,)
         Estimated weight precision of each group. Pruned groups keep the value
-        that caused them to be pruned.
+        that caused them to be pruned, which may be ``inf``.
     alpha : float
         Estimated noise precision.
     active : ndarray of shape (n_features,), dtype=bool
@@ -45,10 +67,12 @@ class GroupARDResult:
     n_iter : int
         Number of iterations run.
     converged : bool
-        Whether the convergence criterion was met before ``max_iter``.
+        Whether the convergence criterion was met, or every group was pruned,
+        before ``max_iter``.
     scores : ndarray of shape (n_iter + 1,) or None
-        Log evidence (plus log hyperprior) at each iteration and for the final
-        posterior, if ``compute_score=True``.
+        If ``compute_score=True``: the log evidence plus log hyperprior at the
+        start of each iteration (before that iteration's updates), followed by
+        its value for the final posterior.
     """
 
     coef: np.ndarray
@@ -63,11 +87,12 @@ class GroupARDResult:
 
 @dataclass(frozen=True)
 class IterationState:
-    """Snapshot passed to the ``callback`` of :func:`fit_group_ard`.
+    """Read-only snapshot passed to the ``callback`` of :func:`fit_group_ard`.
 
-    ``coef`` is the posterior mean computed in this iteration (with newly pruned
-    features set to zero); ``group_lambda``, ``alpha`` and ``active`` are the
-    values after this iteration's updates.
+    ``coef`` is the posterior mean computed in this iteration, with newly pruned
+    features set to zero, and ``rss`` is its weighted residual sum of squares.
+    ``group_lambda``, ``alpha`` and ``active`` are the values after this
+    iteration's updates. The arrays are copies and are not writeable.
     """
 
     iteration: int
@@ -78,10 +103,24 @@ class IterationState:
     rss: float
 
 
+class _IllConditioned(LinAlgError):
+    """The Cholesky route would be too inaccurate; use the SVD instead."""
+
+
+def _check_bound(A, bound):
+    """Raise _IllConditioned if A's largest eigenvalue may exceed ``bound``.
+
+    The largest absolute row sum (Gershgorin) bounds the largest eigenvalue of a
+    symmetric matrix and costs O(m^2), against O(m^3) for the factorisation.
+    """
+    if bound is not None and np.abs(A).sum(axis=1).max() > bound:
+        raise _IllConditioned
+
+
 @dataclass
 class _Posterior:
-    mu: np.ndarray
-    diag_sigma: np.ndarray
+    mu: np.ndarray  # posterior mean of the active weights
+    gamma: np.ndarray  # 1 - d_j * Sigma_jj, the effective degrees of freedom
     logdet_sigma: float
     rss: float
     sigma: np.ndarray | None = None
@@ -106,18 +145,19 @@ class _GramCache:
         return self.gram
 
 
-def _posterior_primal(X, y, idx, d, alpha, Xty, yty, cache, need_sigma):
-    """Posterior via a Cholesky factor of the k x k matrix I + alpha Z'Z."""
+def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=None):
+    """Posterior from a Cholesky factor of the k x k matrix I + alpha Z'Z."""
     k = idx.size
     s = 1.0 / np.sqrt(d)
-    gram = cache.get(X, idx)
     M = alpha * (s[:, None] * gram * s[None, :])
+    _check_bound(M, bound)
     M[np.diag_indices(k)] += 1.0
     L = cholesky(M, lower=True, check_finite=False)
     L_inv = solve_triangular(L, np.eye(k), lower=True, check_finite=False)
     xty = Xty[idx]
-    mu = alpha * s * (L_inv.T @ (L_inv @ (s * xty)))
-    diag_sigma = s**2 * np.einsum("ij,ij->j", L_inv, L_inv)
+    mu = alpha * s * cho_solve((L, True), s * xty, check_finite=False)
+    # 1 - d_j Sigma_jj = 1 - [M^{-1}]_jj; exactly 0 for an all-zero column.
+    gamma = 1.0 - np.einsum("ij,ij->j", L_inv, L_inv)
     logdet = -np.sum(np.log(d)) - 2.0 * np.sum(np.log(np.diag(L)))
     rss = yty - 2.0 * mu @ xty + mu @ gram @ mu
     if rss <= _RSS_CANCELLATION_RATIO * yty:
@@ -126,32 +166,81 @@ def _posterior_primal(X, y, idx, d, alpha, Xty, yty, cache, need_sigma):
     sigma = None
     if need_sigma:
         sigma = s[:, None] * (L_inv.T @ L_inv) * s[None, :]
-    return _Posterior(mu, diag_sigma, float(logdet), float(rss), sigma)
+    return _Posterior(mu, gamma, float(logdet), float(rss), sigma)
 
 
-def _posterior_dual(X, y, idx, d, alpha, need_sigma):
-    """Posterior via a Cholesky factor of the n x n matrix I + alpha Z Z'."""
-    n = X.shape[0]
+def _posterior_dual(Xa, y, d, alpha, need_sigma, bound=None):
+    """Posterior from a Cholesky factor of the n x n matrix I + alpha Z Z'."""
+    n = Xa.shape[0]
     s = 1.0 / np.sqrt(d)
-    Z = X[:, idx] * s
+    Z = Xa * s
     B = alpha * (Z @ Z.T)
+    _check_bound(B, bound)
     B[np.diag_indices(n)] += 1.0
     R = cholesky(B, lower=True, check_finite=False)
     W = solve_triangular(R, Z, lower=True, check_finite=False)
     resid = cho_solve((R, True), y, check_finite=False)  # B^{-1} y = y - X mu
     mu = alpha * s * (Z.T @ resid)
-    diag_sigma = s**2 * (1.0 - alpha * np.einsum("ij,ij->j", W, W))
+    # By Woodbury, 1 - d_j Sigma_jj = alpha ||R^{-1} z_j||^2, with no cancellation.
+    gamma = alpha * np.einsum("ij,ij->j", W, W)
     logdet = -np.sum(np.log(d)) - 2.0 * np.sum(np.log(np.diag(R)))
     sigma = None
     if need_sigma:
-        sigma = s[:, None] * (np.eye(idx.size) - alpha * (W.T @ W)) * s[None, :]
-    return _Posterior(mu, diag_sigma, float(logdet), float(resid @ resid), sigma)
+        sigma = s[:, None] * (np.eye(d.size) - alpha * (W.T @ W)) * s[None, :]
+    return _Posterior(mu, gamma, float(logdet), float(resid @ resid), sigma)
 
 
-def _posterior(X, y, idx, d, alpha, Xty, yty, cache, solver, need_sigma=False):
-    if solver == "primal" or (solver == "auto" and idx.size <= X.shape[0]):
-        return _posterior_primal(X, y, idx, d, alpha, Xty, yty, cache, need_sigma)
-    return _posterior_dual(X, y, idx, d, alpha, need_sigma)
+def _posterior_svd(Xa, y, d, alpha, need_sigma):
+    """Posterior from the thin SVD Z = U S V', for badly conditioned problems."""
+    n, k = Xa.shape
+    s = 1.0 / np.sqrt(d)
+    try:
+        U, sv, Vt = svd(Xa * s, full_matrices=False, check_finite=False)
+    except LinAlgError:
+        U, sv, Vt = svd(
+            Xa * s, full_matrices=False, check_finite=False, lapack_driver="gesvd"
+        )
+    t = alpha * sv**2
+    f = 1.0 / (1.0 + t)  # eigenvalues of M^{-1} on the row space of Z
+    Uty = U.T @ y
+    mu = alpha * s * (Vt.T @ (sv * f * Uty))
+    V2 = Vt**2
+    gamma = (t * f) @ V2
+    # diag(M^{-1}) = sum_r V_jr^2 f_r + ||(I - V V') e_j||^2. The second term is
+    # zero when V is square; otherwise round-off below ~n eps is treated as zero.
+    diag_m = f @ V2
+    if sv.size < k:
+        null = 1.0 - V2.sum(axis=0)
+        null[null <= 4.0 * n * _EPS] = 0.0
+        diag_m = diag_m + null
+    logdet = -np.sum(np.log(d)) - np.sum(np.log1p(t))
+    resid = (y - U @ Uty) + U @ (f * Uty)
+    sigma = None
+    if need_sigma:
+        if sv.size == k:
+            m_inv = Vt.T @ (f[:, None] * Vt)
+        else:
+            m_inv = np.eye(k) - Vt.T @ ((t * f)[:, None] * Vt)
+            m_inv[np.diag_indices(k)] = diag_m
+        sigma = s[:, None] * m_inv * s[None, :]
+    return _Posterior(mu, gamma, float(logdet), float(resid @ resid), sigma)
+
+
+def _posterior(X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=False):
+    """Posterior of the active weights, choosing the most suitable factorisation."""
+    use_primal = solver == "primal" or (solver == "auto" and idx.size <= X.shape[0])
+    threshold = _SVD_THRESHOLD_FINAL if need_sigma else _SVD_THRESHOLD_ITER
+    # The trace bounds the largest eigenvalue of alpha Z'Z and is cheap; only if
+    # it is too large is the tighter Gershgorin bound computed on the matrix.
+    trace_bound = alpha * np.sum(col_sq[idx] / d)
+    bound = None if trace_bound <= threshold else threshold
+    try:
+        if use_primal:
+            gram = cache.get(X, idx)
+            return _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound)
+        return _posterior_dual(X[:, idx], y, d, alpha, need_sigma, bound)
+    except LinAlgError:
+        return _posterior_svd(X[:, idx], y, d, alpha, need_sigma)
 
 
 def _log_evidence(post, d, group_lambda_active, alpha, n_eff, hyper):
@@ -168,6 +257,17 @@ def _log_evidence(post, d, group_lambda_active, alpha, n_eff, hyper):
         - n_eff * np.log(2.0 * np.pi)
     )
     return float(score)
+
+
+def _readonly_copy(a):
+    a = np.array(a, copy=True)
+    a.flags.writeable = False
+    return a
+
+
+def _check_positive(name, value):
+    if not (np.isfinite(value) and value > 0):
+        raise ValueError(f"{name} must be a positive finite number; got {value!r}.")
 
 
 def fit_group_ard(
@@ -195,10 +295,10 @@ def fit_group_ard(
     Parameters
     ----------
     X : ndarray of shape (n_samples, n_features)
-        Design matrix, already centred if an intercept is wanted, and with rows
-        multiplied by the square root of any sample weights.
+        Finite design matrix, already centred if an intercept is wanted, and with
+        rows multiplied by the square root of any sample weights.
     y : ndarray of shape (n_samples,)
-        Targets, transformed in the same way as ``X``.
+        Finite targets, transformed in the same way as ``X``.
     groups : ndarray of shape (n_features,)
         Integer group codes ``0 .. n_groups - 1``.
     n_eff : float, default=None
@@ -206,31 +306,43 @@ def fit_group_ard(
         Defaults to ``n_samples``.
     prune : bool, default=True
         Whether to drop groups whose precision reaches ``threshold_lambda``.
-        Groups with infinite precision are always dropped.
-    max_iter, tol
-        Iteration limit, and the threshold on the L1 change in ``coef`` between
-        iterations used to declare convergence (as in scikit-learn).
+        Groups whose precision becomes infinite (no evidence for any signal) are
+        always dropped.
+    max_iter : int, default=300
+        Maximum number of iterations.
+    tol : float, default=1e-3
+        Stop when the L1 norm of the change in ``coef`` between iterations falls
+        below ``tol`` (scikit-learn's criterion).
     threshold_lambda : float, default=1e4
         Precision above which a group is pruned.
     lambda_init : float, default=1.0
         Initial weight precision for every group.
     alpha_init : float, default=None
-        Initial noise precision. Defaults to ``n_eff / (y'y + eps)``, which is
-        ``1 / var(y)`` for centred data.
+        Initial noise precision. Defaults to ``1 / (y'y / n_eff + eps)``, which
+        is ``1 / (var(y) + eps)`` for centred data.
     alpha_1, alpha_2, lambda_1, lambda_2 : float, default=1e-6
         Shape and rate of the Gamma hyperpriors on the noise and weight precisions.
     compute_score : bool, default=False
-        Whether to record the log evidence at each iteration.
+        Whether to record the log evidence plus log hyperprior.
     solver : {"auto", "primal", "dual"}, default="auto"
         ``"primal"`` factors a matrix the size of the active feature set;
         ``"dual"`` factors one the size of the sample set. ``"auto"`` picks the
-        smaller one at every iteration.
+        smaller one at every iteration. Badly conditioned problems use an SVD in
+        either case.
     callback : callable, default=None
         Called after each iteration with an :class:`IterationState`.
 
     Returns
     -------
     GroupARDResult
+
+    Notes
+    -----
+    The noise precision uses MacKay's update ``(n_eff - sum(gamma) + 2 alpha_1) /
+    (rss + 2 alpha_2)``. Its numerator can be non-positive when ``n_eff`` is
+    smaller than the number of well-determined parameters (for example, weights
+    that sum to one); the EM update ``(n_eff + 2 alpha_1) / (rss + sum(gamma) /
+    alpha + 2 alpha_2)``, which is always positive, is then used for that step.
     """
     X = np.asarray(X, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
@@ -244,17 +356,28 @@ def fit_group_ard(
         raise ValueError("groups must be non-negative integer codes.")
     if max_iter < 1:
         raise ValueError(f"max_iter must be at least 1; got {max_iter!r}.")
+    if not tol >= 0:
+        raise ValueError(f"tol must be non-negative; got {tol!r}.")
+    if not threshold_lambda > 0:
+        raise ValueError(f"threshold_lambda must be positive; got {threshold_lambda!r}.")
     if solver not in ("auto", "primal", "dual"):
         raise ValueError(f"solver must be 'auto', 'primal' or 'dual'; got {solver!r}.")
+    n_eff = float(n_samples if n_eff is None else n_eff)
+    _check_positive("n_eff", n_eff)
+    _check_positive("lambda_init", lambda_init)
+    for name, value in [("alpha_1", alpha_1), ("alpha_2", alpha_2),
+                        ("lambda_1", lambda_1), ("lambda_2", lambda_2)]:
+        if not (np.isfinite(value) and value >= 0):
+            raise ValueError(f"{name} must be non-negative and finite; got {value!r}.")
 
     n_groups = int(groups.max()) + 1 if n_features else 0
-    n_eff = float(n_samples if n_eff is None else n_eff)
     hyper = (alpha_1, alpha_2, lambda_1, lambda_2)
-    eps = np.finfo(np.float64).eps
 
     Xty = X.T @ y
     yty = float(y @ y)
-    alpha = float(n_eff / (yty + eps) if alpha_init is None else alpha_init)
+    col_sq = np.einsum("ij,ij->j", X, X)
+    alpha = float(1.0 / (yty / n_eff + _EPS) if alpha_init is None else alpha_init)
+    _check_positive("alpha_init", alpha)
     group_lambda = np.full(n_groups, float(lambda_init))
     active = np.ones(n_features, dtype=bool)
     coef = np.zeros(n_features)
@@ -271,29 +394,40 @@ def fit_group_ard(
     for n_iter in range(1, max_iter + 1):
         idx = np.flatnonzero(active)
         d = group_lambda[groups[idx]]
-        post = _posterior(X, y, idx, d, alpha, Xty, yty, cache, solver)
+        post = _posterior(X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver)
         coef = np.zeros(n_features)
         coef[idx] = post.mu
         if scores is not None:
             scores.append(score_of(post, idx, d))
 
-        gamma = 1.0 - d * post.diag_sigma
+        # gamma lies in [0, 1]; clip round-off below zero.
+        gamma = np.maximum(post.gamma, 0.0)
         g_idx = groups[idx]
         present = np.bincount(g_idx, minlength=n_groups) > 0
-        gamma_sum = np.bincount(g_idx, weights=gamma, minlength=n_groups)
-        coef_sq_sum = np.bincount(g_idx, weights=post.mu**2, minlength=n_groups)
-        with np.errstate(divide="ignore"):
-            new_lambda = (gamma_sum + 2.0 * lambda_1) / (coef_sq_sum + 2.0 * lambda_2)
+        numer = np.bincount(g_idx, weights=gamma, minlength=n_groups) + 2.0 * lambda_1
+        denom = np.bincount(g_idx, weights=post.mu**2, minlength=n_groups) + 2.0 * lambda_2
+        # A group with no evidence for any variance (numer == 0), or with zero
+        # coefficients under a flat rate prior (denom == 0), has infinite precision.
+        new_lambda = np.full(n_groups, np.inf)
+        finite = (numer > 0) & (denom > 0)
+        new_lambda[finite] = numer[finite] / denom[finite]
         group_lambda[present] = new_lambda[present]
-        with np.errstate(divide="ignore"):
-            alpha = (n_eff - gamma.sum() + 2.0 * alpha_1) / (post.rss + 2.0 * alpha_2)
-        if not np.isfinite(alpha):
+
+        alpha_numer = n_eff - gamma.sum() + 2.0 * alpha_1
+        if alpha_numer > 0:
+            alpha_new = alpha_numer / (post.rss + 2.0 * alpha_2)
+        else:
+            alpha_new = (n_eff + 2.0 * alpha_1) / (
+                post.rss + gamma.sum() / alpha + 2.0 * alpha_2
+            )
+        if not (np.isfinite(alpha_new) and alpha_new > 0):
             raise FloatingPointError(
                 "The noise precision diverged (the data are fitted exactly); "
                 "use alpha_2 > 0."
             )
+        alpha = float(alpha_new)
 
-        keep = np.isfinite(group_lambda)
+        keep = np.isfinite(group_lambda) & (group_lambda > 0)
         if prune:
             keep &= group_lambda < threshold_lambda
         active &= keep[groups]
@@ -303,10 +437,10 @@ def fit_group_ard(
             callback(
                 IterationState(
                     iteration=n_iter,
-                    coef=coef.copy(),
-                    group_lambda=group_lambda.copy(),
+                    coef=_readonly_copy(coef),
+                    group_lambda=_readonly_copy(group_lambda),
                     alpha=alpha,
-                    active=active.copy(),
+                    active=_readonly_copy(active),
                     rss=post.rss,
                 )
             )
@@ -316,7 +450,6 @@ def fit_group_ard(
             break
         coef_old = coef
         if not active.any():
-            # Nothing left to estimate; the empty model is a fixed point.
             converged = True
             break
 
@@ -326,10 +459,18 @@ def fit_group_ard(
     coef = np.zeros(n_features)
     if idx.size:
         d = group_lambda[groups[idx]]
-        post = _posterior(X, y, idx, d, alpha, Xty, yty, cache, solver, need_sigma=True)
+        post = _posterior(
+            X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=True
+        )
         coef[idx] = post.mu
         sigma = post.sigma
     else:
+        # With no features left, the noise precision has a closed-form optimum.
+        alpha = (n_eff + 2.0 * alpha_1) / (yty + 2.0 * alpha_2)
+        if not (np.isfinite(alpha) and alpha > 0):
+            raise FloatingPointError(
+                "The noise precision diverged (y is identically zero); use alpha_2 > 0."
+            )
         d = np.zeros(0)
         post = _Posterior(np.zeros(0), np.zeros(0), 0.0, yty, None)
         sigma = np.zeros((0, 0))

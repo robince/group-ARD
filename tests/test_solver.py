@@ -1,10 +1,16 @@
 """Tests for the NumPy/SciPy solver in groupard._solver."""
 
+import warnings
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from sklearn.linear_model import ARDRegression, BayesianRidge
 
+import groupard._solver as solver_module
 from groupard import IterationState, fit_group_ard
+
+EPS = np.finfo(np.float64).eps
 
 
 def _centred_problem(n_samples, n_features, n_informative=3, seed=0, noise=0.5):
@@ -34,7 +40,7 @@ def _log_objective(X, y, groups, group_lambda, alpha, hyper):
 
 @pytest.mark.parametrize("solver", ["primal", "dual"])
 @pytest.mark.parametrize("shape", [(60, 12), (15, 40)])
-@pytest.mark.parametrize("max_iter", [1, 2, 5])
+@pytest.mark.parametrize("max_iter", [1, 2, 3, 4, 5])
 def test_outputs_are_the_posterior_under_returned_hyperparameters(solver, shape, max_iter):
     X, y = _centred_problem(*shape)
     groups = _groups(shape[1], 3)
@@ -64,11 +70,60 @@ def test_primal_and_dual_agree(shape, design):
     kw = dict(max_iter=10, tol=0.0, compute_score=True)
     a = fit_group_ard(X, y, groups, solver="primal", **kw)
     b = fit_group_ard(X, y, groups, solver="dual", **kw)
-    assert_allclose(a.coef, b.coef, rtol=1e-6, atol=1e-8)
-    assert_allclose(a.group_lambda, b.group_lambda, rtol=1e-6)
-    assert_allclose(a.alpha, b.alpha, rtol=1e-8)
-    assert_allclose(a.sigma, b.sigma, rtol=1e-6, atol=1e-10)
-    assert_allclose(a.scores, b.scores, rtol=1e-8)
+    # Each iteration is accurate to about eps * cond; the fixed-point iteration
+    # can amplify that, more so for nearly collinear columns.
+    rtol = 1e-10 if design == "independent" and n > p else 1e-6
+    assert_allclose(a.coef, b.coef, rtol=rtol, atol=rtol * 1e-2)
+    assert_allclose(a.group_lambda, b.group_lambda, rtol=rtol)
+    assert_allclose(a.alpha, b.alpha, rtol=rtol)
+    assert_allclose(a.sigma, b.sigma, rtol=rtol, atol=rtol * 1e-4)
+    assert_allclose(a.scores, b.scores, rtol=rtol)
+
+
+@pytest.mark.parametrize("shape", [(80, 30), (30, 80)])
+def test_svd_path_matches_cholesky_path(shape, monkeypatch):
+    X, y = _centred_problem(*shape, seed=7)
+    groups = _groups(shape[1], 3)
+    kw = dict(max_iter=8, tol=0.0, compute_score=True)
+    ref = fit_group_ard(X, y, groups, **kw)
+    monkeypatch.setattr(solver_module, "_SVD_THRESHOLD_ITER", 0.0)
+    monkeypatch.setattr(solver_module, "_SVD_THRESHOLD_FINAL", 0.0)
+    res = fit_group_ard(X, y, groups, **kw)
+    assert_allclose(res.coef, ref.coef, rtol=1e-9, atol=1e-12)
+    assert_allclose(res.sigma, ref.sigma, rtol=1e-9, atol=1e-14)
+    assert_allclose(res.alpha, ref.alpha, rtol=1e-9)
+    assert_allclose(res.scores, ref.scores, rtol=1e-9)
+
+
+def test_auto_switches_from_dual_to_primal_and_caches_gram(monkeypatch):
+    # One group per feature on a sparse problem prunes from 60 features to
+    # fewer than 30, so "auto" must move from the dual to the primal form.
+    X, y = _centred_problem(30, 60, seed=2)
+    calls = []
+    for name in ("_posterior_primal", "_posterior_dual", "_posterior_svd"):
+        original = getattr(solver_module, name)
+
+        def wrapper(*args, _name=name, _original=original, **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(solver_module, name, wrapper)
+    gram_builds = []
+    original_get = solver_module._GramCache.get
+
+    def counting_get(self, X_, idx):
+        if self.idx is None:
+            gram_builds.append(idx.size)
+        return original_get(self, X_, idx)
+
+    monkeypatch.setattr(solver_module._GramCache, "get", counting_get)
+    res = fit_group_ard(X, y, np.arange(60), max_iter=50)
+    assert calls[0] == "_posterior_dual"
+    assert "_posterior_primal" in calls
+    first_primal = calls.index("_posterior_primal")
+    assert set(calls[first_primal:]) == {"_posterior_primal"}
+    assert len(gram_builds) == 1 and gram_builds[0] <= X.shape[0]
+    assert res.active.sum() <= X.shape[0]
 
 
 def test_auto_solver_matches_primal():
@@ -186,6 +241,11 @@ def test_n_eff_scales_noise_precision_update():
         (dict(groups=-np.ones(6, dtype=int)), "non-negative"),
         (dict(solver="qr"), "solver"),
         (dict(max_iter=0), "max_iter"),
+        (dict(n_eff=0.0), "n_eff"),
+        (dict(lambda_init=0.0), "lambda_init"),
+        (dict(alpha_init=-1.0), "alpha_init"),
+        (dict(lambda_1=-1.0), "lambda_1"),
+        (dict(tol=-1.0), "tol"),
     ],
 )
 def test_invalid_arguments(kwargs, match):
@@ -194,3 +254,152 @@ def test_invalid_arguments(kwargs, match):
     args.update(kwargs)
     with pytest.raises(ValueError, match=match):
         fit_group_ard(X, y, **args)
+
+
+def test_pruning_on_the_final_iteration_gives_consistent_outputs():
+    rng = np.random.RandomState(0)
+    X = rng.randn(30, 15)
+    y = X[:, :3] @ rng.randn(3) + rng.randn(30)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    states = []
+    res = fit_group_ard(X, y, np.arange(15), max_iter=2, callback=states.append)
+    assert states[-1].active.sum() < states[-2].active.sum()  # pruned at the end
+    act = res.active
+    sigma = np.linalg.inv(res.alpha * X[:, act].T @ X[:, act] + np.diag(res.group_lambda[act]))
+    assert_allclose(res.sigma, sigma, rtol=1e-8)
+    assert_allclose(res.coef[act], res.alpha * sigma @ X[:, act].T @ y, rtol=1e-8)
+
+
+def test_residual_is_accurate_when_nearly_zero():
+    rng = np.random.RandomState(8)
+    X = rng.randn(200, 5)
+    y = X @ rng.randn(5) + 1e-7 * rng.randn(200)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    states = []
+    # A large alpha_init makes the first posterior nearly the least-squares fit,
+    # while keeping alpha * trace(Z'Z) below the SVD threshold.
+    fit_group_ard(
+        X, y, np.arange(5), max_iter=1, threshold_lambda=np.inf, alpha_init=1e4,
+        solver="primal", callback=states.append,
+    )
+    resid = y - X @ states[0].coef
+    assert states[0].rss < 1e-6 * (y @ y)  # the cancellation-prone regime
+    assert_allclose(states[0].rss, resid @ resid, rtol=1e-6)
+
+
+@pytest.mark.parametrize("solver", ["primal", "dual"])
+def test_constant_target_with_duplicated_columns(solver):
+    # The rescaled matrix is ~2**56 * ones, which swamps the identity term.
+    X = np.tile([[1.0, 1.0], [-1.0, -1.0]], (2, 1))
+    res = fit_group_ard(X, np.zeros(4), np.arange(2), solver=solver)
+    assert np.all(res.coef == 0.0)
+    assert np.isfinite(res.alpha) and res.alpha > 0
+
+
+def test_extreme_scale_posterior_variances_are_accurate():
+    A = 2.0**30
+    X = np.array([[A, 0.0, 0.0], [0.0, A, 0.0]])
+    res = fit_group_ard(
+        X, np.array([A, A]), np.arange(3), alpha_init=1.0, alpha_1=1.0, alpha_2=1.0,
+        prune=False, max_iter=1,
+    )
+    lam = res.group_lambda
+    exact = np.array([1 / (lam[0] + res.alpha * A**2), 1 / (lam[1] + res.alpha * A**2), 1 / lam[2]])
+    assert_allclose(np.diag(res.sigma), exact, rtol=1e-10)
+    x = np.array([A, 0.0, 0.0])
+    assert_allclose(x @ res.sigma @ x, A**2 * exact[0], rtol=1e-10)
+
+
+@pytest.mark.parametrize("n_eff", [0.1, 1.0])
+def test_fractional_frequency_weights_keep_alpha_positive(n_eff):
+    rng = np.random.RandomState(9)
+    X = rng.randn(10, 4)
+    y = X @ rng.randn(4) + 0.1 * rng.randn(10)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    w = np.sqrt(n_eff / 10)  # equal weights summing to n_eff
+    states = []
+    res = fit_group_ard(w * X, w * y, np.arange(4), n_eff=n_eff, callback=states.append)
+    assert all(s.alpha > 0 for s in states)
+    assert np.isfinite(res.alpha) and res.alpha > 0
+    assert np.all(np.isfinite(res.sigma))
+
+
+def test_default_alpha_init_is_inverse_variance():
+    X, y = _centred_problem(40, 6, seed=10)
+    y = 1e-9 * y  # small enough that misplacing eps would change the start
+    groups = _groups(6, 2)
+    default = fit_group_ard(X, y, groups, max_iter=3, compute_score=True)
+    explicit = fit_group_ard(
+        X, y, groups, max_iter=3, compute_score=True, alpha_init=1.0 / (y @ y / 40 + EPS)
+    )
+    assert_allclose(default.scores, explicit.scores, rtol=1e-12)
+    assert_allclose(default.coef, explicit.coef, rtol=1e-12)
+
+
+@pytest.mark.parametrize("lambda_2", [0.0, 1e-6])
+def test_zero_column_with_flat_shape_prior_is_pruned_cleanly(lambda_2):
+    rng = np.random.RandomState(11)
+    X = np.c_[rng.randn(20, 2), np.zeros(20)]
+    y = X[:, 0] + 0.1 * rng.randn(20)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res = fit_group_ard(X, y, np.arange(3), lambda_1=0.0, lambda_2=lambda_2)
+    assert not np.any(np.isnan(res.group_lambda))
+    assert res.group_lambda[2] == np.inf
+    assert not res.active[2]
+    assert res.active[0]
+
+
+def test_empty_model_noise_precision_is_its_optimum():
+    X = np.array([[-1.0], [1.0]])
+    y = np.array([-1.0, 1.0])
+    res = fit_group_ard(X, y, np.array([0]), threshold_lambda=0.1)
+    assert not res.active.any() and res.converged
+    assert_allclose(res.alpha, (2 + 2e-6) / (2 + 2e-6))
+
+
+def test_callback_state_is_read_only():
+    X, y = _centred_problem(50, 6)
+    states = []
+    fit_group_ard(X, y, _groups(6, 2), max_iter=2, callback=states.append)
+    for name in ("coef", "group_lambda", "active"):
+        with pytest.raises(ValueError):
+            getattr(states[0], name)[0] = 0
+
+
+@pytest.mark.parametrize("shape", [(100, 8), (30, 60)])
+@pytest.mark.parametrize("max_iter", [1, 3, 300])
+def test_single_group_without_pruning_matches_bayesian_ridge(shape, max_iter):
+    X, y = _centred_problem(*shape, seed=12)
+    br = BayesianRidge(max_iter=max_iter, compute_score=True, fit_intercept=False).fit(X, y)
+    res = fit_group_ard(
+        X, y, np.zeros(shape[1], dtype=int), prune=False, max_iter=max_iter,
+        alpha_init=1.0 / (np.var(y) + EPS), compute_score=True,
+    )
+    assert res.n_iter == br.n_iter_
+    assert_allclose(res.coef, br.coef_, rtol=1e-9, atol=1e-12)
+    assert_allclose(res.alpha, br.alpha_, rtol=1e-9)
+    assert_allclose(res.group_lambda[0], br.lambda_, rtol=1e-9)
+    assert_allclose(res.sigma, br.sigma_, rtol=1e-9, atol=1e-14)
+    # BayesianRidge's last score pairs the previous iteration's coef_ with the
+    # final residual, so only the per-iteration scores are compared.
+    assert_allclose(res.scores[:-1], br.scores_[:-1], rtol=1e-9)
+
+
+@pytest.mark.parametrize("shape", [(100, 8), (30, 60)])
+@pytest.mark.parametrize("max_iter", [1, 3, 300])
+def test_one_group_per_feature_matches_ard_regression(shape, max_iter):
+    X, y = _centred_problem(*shape, seed=13)
+    ard = ARDRegression(max_iter=max_iter, fit_intercept=False).fit(X, y)
+    res = fit_group_ard(
+        X, y, np.arange(shape[1]), max_iter=max_iter, alpha_init=1.0 / (np.var(y) + EPS)
+    )
+    assert res.n_iter == ard.n_iter_
+    keep = ard.lambda_ < ard.threshold_lambda
+    assert_allclose(res.active, keep)
+    # sklearn's Woodbury path (n < p) is less accurate than ours, hence rtol.
+    assert_allclose(res.coef, ard.coef_, rtol=1e-6, atol=1e-9)
+    assert_allclose(res.alpha, ard.alpha_, rtol=1e-6)
+    assert_allclose(res.group_lambda, ard.lambda_, rtol=1e-6)
+    assert_allclose(res.sigma, ard.sigma_, rtol=1e-6, atol=1e-12)

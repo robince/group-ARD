@@ -14,6 +14,9 @@ from groupard import GroupARDRegression, fit_group_ard
 # (n_samples, n_features, group_size)
 CASES = [(300, 600, 10), (200, 1500, 15), (2000, 400, 10), (500, 20000, 10)]
 
+# Above this many features, solvers that form a p x p matrix are skipped.
+DENSE_LIMIT = 5000
+
 
 def make_problem(n_samples, n_features, group_size, seed=3):
     rng = np.random.RandomState(seed)
@@ -26,6 +29,7 @@ def make_problem(n_samples, n_features, group_size, seed=3):
 
 def best_of(fn, repeats):
     times = []
+    result = None
     for _ in range(repeats):
         start = time.perf_counter()
         result = fn()
@@ -33,35 +37,42 @@ def best_of(fn, repeats):
     return min(times), result
 
 
-def main(max_iter=100, repeats=3, max_features=None):
-    print(f"max_iter={max_iter}, best of {repeats}")
-    print(f"{'n':>6} {'p':>6} {'groups':>6}  {'estimator':>9} {'primal':>8} {'dual':>8}  active")
+def main(max_iter=100, repeats=3, estimator_max_features=DENSE_LIMIT):
+    print(f"max_iter={max_iter}, tol=0, best of {repeats} (- = skipped)")
+    header = ["n", "p", "groups", "estimator", "auto", "primal", "dual", "active"]
+    print("".join(f"{h:>11}" for h in header))
     for n, p, size in CASES:
-        if max_features is not None and p > max_features:
-            continue
         X, y, groups = make_problem(n, p, size)
-        est = GroupARDRegression(groups=groups, max_iter=max_iter, tol=0.0)
-        t_est, _ = best_of(lambda: est.fit(X, y), repeats)
+        row = {}
+        if estimator_max_features is None or p <= estimator_max_features:
+            est = GroupARDRegression(groups=groups, max_iter=max_iter, tol=0.0)
+            row["estimator"], _ = best_of(lambda: est.fit(X, y), repeats)
         Xc, yc = X - X.mean(axis=0), y - y.mean()
-        timings = {}
-        for solver in ("primal", "dual"):
-            if solver == "primal" and p > 5000:
-                timings[solver] = float("nan")  # would form a p x p Gram matrix
+        active = None
+        for solver in ("auto", "primal", "dual"):
+            if solver == "primal" and p > DENSE_LIMIT:
                 continue
-            timings[solver], res = best_of(
+            row[solver], res = best_of(
                 lambda: fit_group_ard(Xc, yc, groups, max_iter=max_iter, tol=0.0, solver=solver),
                 repeats,
             )
-        print(
-            f"{n:>6} {p:>6} {p // size:>6}  {t_est:>8.3f}s {timings['primal']:>7.3f}s "
-            f"{timings['dual']:>7.3f}s  {est.active_mask_.sum()}"
-        )
+            if solver == "auto":
+                active = int(res.active.sum())
+        cells = [n, p, p // size]
+        cells += [f"{row[k]:.3f}s" if k in row else "-" for k in header[3:7]]
+        cells.append(active)
+        print("".join(f"{c:>11}" for c in cells))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-iter", type=int, default=100)
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--max-features", type=int, default=None, help="skip larger cases")
+    parser.add_argument(
+        "--estimator-max-features", type=int, default=DENSE_LIMIT,
+        help="skip GroupARDRegression on larger cases (0.1.0 forms a p x p matrix); "
+        "pass -1 for no limit",
+    )
     args = parser.parse_args()
-    main(args.max_iter, args.repeats, args.max_features)
+    limit = None if args.estimator_max_features < 0 else args.estimator_max_features
+    main(args.max_iter, args.repeats, limit)

@@ -111,14 +111,16 @@ def fit_group_ard(
 
 Notation: `d_j = λ_{g(j)}` for each active feature j, `D = diag(d)`, `Z = X D^{-1/2}`.
 Here λ is the weight precision and β the noise precision. `n_eff` replaces `len(X)`
-everywhere.
+everywhere. (This section was revised after the Phase 1 Codex review.)
 
 **Primal form,** for when k ≤ n (k is the number of active features):
-- `M = I_k + β·ZᵀZ = L Lᵀ` (Cholesky). Every eigenvalue of M is at least 1, so the
-  factorisation cannot fail on finite input. This replaces `pinvh`, whose relative
-  cut-off threw away valid directions (Codex finding 7).
-- `μ = β D^{-1/2} M^{-1} Zᵀy`
-- `diag Σ = d^{-1} ⊙ colsum((L^{-1})²)`
+- `M = I_k + β·ZᵀZ = L Lᵀ` (Cholesky). Every eigenvalue of M is at least 1 in exact
+  arithmetic, but when `β·ZᵀZ` is huge the identity is lost to rounding, and
+  Cholesky can fail or become inaccurate; the SVD form below then takes over. This
+  replaces `pinvh`, whose relative cut-off threw away valid directions (Codex
+  finding 7).
+- `μ = β D^{-1/2} M^{-1} Zᵀy` (via `cho_solve`)
+- `γ_j = 1 − d_j Σ_jj = 1 − colsum((L^{-1})²)_j`, exactly 0 for an all-zero column.
 - `log|Σ| = −Σ log d − 2 Σ log L_ii`
 - `ZᵀZ` and `Zᵀy` come from `G = XᵀX` and `Xᵀy`, computed once. The active set only
   ever shrinks, so each later iteration just takes a subset with `np.ix_`.
@@ -127,48 +129,70 @@ everywhere.
   directly at O(nk) cost.
 
 **Dual form (Woodbury),** for when k > n:
-- `B = I_n + β·Z Zᵀ = R Rᵀ` (Cholesky). Again every eigenvalue is at least 1.
+- `B = I_n + β·Z Zᵀ = R Rᵀ` (Cholesky), with the same caveat as M.
 - `μ = β D^{-1/2} Zᵀ B^{-1} y`
 - The residual is exactly `y − Xμ = B^{-1} y`, so there is no subtraction to lose
   precision.
-- `diag Σ = d^{-1} ⊙ (1 − β·colsum((R^{-1}Z)²))`
+- `γ_j = β‖R^{-1}z_j‖²`, which avoids the cancellation in `1 − d_j Σ_jj`.
 - `log|Σ| = −Σ log d − 2 Σ log R_ii`, using Sylvester's identity `|M| = |B|`.
 - Cost is O(n²k + n³) per iteration, against O(k³) for the primal form.
+
+**SVD form,** for badly conditioned problems: with the thin SVD `Z = U S Vᵀ` and
+`t_r = β s_r²`, `M^{-1} = V diag(1/(1+t)) Vᵀ` plus the projector onto the null space
+of Z (zero when V is square). Then `μ = β D^{-1/2} V (s ⊙ (Uᵀy)/(1+t))`,
+`γ = (t/(1+t)) · (V∘V)`, `log|Σ| = −Σ log d − Σ log(1+t)`, and the residual is
+`(y − UUᵀy) + U((Uᵀy)/(1+t))`. The identity term is exact, so nothing is lost when
+`t` is huge. The Cholesky forms have relative error about `eps·t_max` in the
+smallest posterior variances, so the SVD form is used when an upper bound on
+`t_max` (the trace of `βZᵀZ`, or, if that is too large, the largest absolute row
+sum of the formed matrix) exceeds `1e-6/eps` during iterations, or `1/sqrt(eps)`
+for the final posterior that gives `sigma_`. It is also used if Cholesky fails.
 
 With `"auto"`, the choice is made again at every iteration. A problem with more
 features than samples starts in the dual form and moves to the primal form once
 pruning brings k down to n or below. At that point the Gram matrix of the remaining
 active columns is computed once.
 
-**One iteration.** This is the same order as `ARDRegression`, which keeps the parity
-tests exact.
-1. Compute the posterior (μ, diag Σ) and the residual sum of squares.
-2. `γ_j = 1 − d_j Σ_jj`. Do not clip it, to stay in parity with sklearn.
-3. `β ← (n_eff − Σγ + 2α₁) / (rss + 2α₂)`
+**One iteration.** This is the same order as `ARDRegression` and `BayesianRidge`,
+which keeps the parity tests exact.
+1. Compute the posterior (μ, γ) and the residual sum of squares. If
+   `compute_score` is set, record the log evidence for this posterior and the
+   current hyperparameters, before they are updated (as `BayesianRidge` does).
+2. Clip γ below at 0, which only removes round-off.
+3. Noise precision: `β ← (n_eff − Σγ + 2α₁) / (rss + 2α₂)`. The numerator can be
+   zero or negative when `n_eff` is below the number of well-determined parameters,
+   for example with frequency weights that sum to 1. In that case use the EM
+   update `β ← (n_eff + 2α₁) / (rss + Σγ/β + 2α₂)`, which is always positive.
 4. Sum γ and μ² within each group with `np.bincount`, then set
-   `λ_g ← (Σ_{j∈g} γ_j + 2λ₁) / (Σ_{j∈g} μ_j² + 2λ₂)` for each active group. If
-   `λ₂ = 0` and `μ_g = 0`, set `λ_g = inf`, which prunes it.
-5. If pruning is on, keep only features with `λ_{g(j)} < threshold_lambda`, and set
-   coefficients of dropped features to 0.
-6. If `compute_score` is set, record the log evidence (formula below).
-7. Stop if no features are active, or if
-   `iter > 0 and ‖μ − μ_prev‖₁ < tol`. This is sklearn's convergence test, kept as it
-   is for parity.
+   `λ_g ← (Σ_{j∈g} γ_j + 2λ₁) / (Σ_{j∈g} μ_j² + 2λ₂)` for each active group. If the
+   numerator is 0 (no evidence for any variance, e.g. an all-zero column with
+   `λ₁ = 0`) or the denominator is 0, set `λ_g = inf`. No 0/0 is evaluated.
+5. Keep only groups with finite, positive λ and, if pruning is on, `λ_g <
+   threshold_lambda`. Set coefficients of dropped features to 0.
+6. Stop if `iter > 0 and ‖μ − μ_prev‖₁ < tol` (sklearn's convergence test), or if
+   no features are active.
 
 **After the loop:** if any feature is active, compute the posterior again from the
 final λ and β, and the active set. This fixes the crash and the mismatched outputs
-(finding R2/C2). If none are active, `coef = 0` and `sigma` has shape `(0, 0)`. If
-`max_iter` was reached without converging, set `converged=False`; the estimator then
-issues a `ConvergenceWarning`.
+(finding R2/C2). If none are active, `coef = 0`, `sigma` has shape `(0, 0)`, and β is
+set to the optimum of the empty model, `(n_eff + 2α₁)/(yᵀy + 2α₂)`. If `max_iter`
+was reached without converging, set `converged=False`; the estimator then issues a
+`ConvergenceWarning`. With `compute_score`, a final score for this posterior is
+appended, so `scores` has `n_iter + 1` entries.
 
-**Initial values:** `β₀ = 1/(weighted var(y) + eps)` if `alpha_init` is None, and
-`λ₀ = lambda_init`. This fixes the crash on a constant `y` (R4/C5).
+**Initial values:** `β₀ = 1/(yᵀy/n_eff + eps)` if `alpha_init` is None, which is
+`1/(var(y) + eps)` for centred data; the estimator passes `1/(weighted var(y) +
+eps)` explicitly, as sklearn does. `λ₀ = lambda_init`. This fixes the crash on a
+constant `y` (R4/C5).
 
 **Log evidence:** this follows `BayesianRidge`'s convention, with Gamma hyperpriors on
 log precision as in Tipping's Appendix A.
 `L = Σ_{active g}(λ₁ log λ_g − λ₂ λ_g) + α₁ log β − α₂ β + ½[Σ_{active j} log d_j +
 n_eff log β − β·rss − Σ_j d_j μ_j² + log|Σ| − n_eff log 2π]`.
-With a single group this is exactly `BayesianRidge`'s score, which the tests check.
+With a single group this is `BayesianRidge`'s score. The tests check every entry
+except the last: `BayesianRidge` computes its final score from the previous
+iteration's coefficients with the new residual, whereas ours uses the final
+posterior throughout.
 
 ### Phase 1 tests (`test_solver.py`)
 
