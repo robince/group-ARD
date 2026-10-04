@@ -200,6 +200,7 @@ def test_unorderable_labels_use_first_appearance():
         [[0], [0], [1], [1], [2], [2]],
         np.array([[0, 0, 1, 1, 2, 2]]),
         "object array of lists",
+        0,
     ],
 )
 def test_malformed_groups_raise(groups):
@@ -254,10 +255,12 @@ def test_invalid_parameters(params, name):
         GroupARDRegression(**params).fit(X, y)
 
 
-def test_old_parameter_names_are_rejected():
-    # D3: renamed outright, so old calls fail loudly.
+@pytest.mark.parametrize("name", ["alpha_init", "alpha_threshold"])
+def test_old_parameter_names_are_rejected(name):
+    # D3: renamed outright, so old calls fail loudly; in particular alpha_init
+    # must never silently mean the noise precision.
     with pytest.raises(TypeError):
-        GroupARDRegression(alpha_threshold=1e4)
+        GroupARDRegression(**{name: 1.0})
 
 
 # Fitted model --------------------------------------------------------------

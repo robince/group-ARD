@@ -6,6 +6,7 @@ import numbers
 import warnings
 
 import numpy as np
+from numpy.typing import ArrayLike
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils.validation import check_is_fitted, validate_data
@@ -134,7 +135,9 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         self.copy_X = copy_X
         self.verbose = verbose
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(
+        self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | float | None = None
+    ) -> "GroupARDRegression":
         """Fit the model.
 
         Parameters
@@ -234,7 +237,9 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
             self.intercept_ = 0.0
         return self
 
-    def predict(self, X, return_std=False):
+    def predict(
+        self, X: ArrayLike, return_std: bool = False
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Predict using the fitted model.
 
         Parameters
@@ -263,7 +268,8 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         y_mean = X @ self.coef_ + self.intercept_
         if not return_std:
             return y_mean
-        Xa = (X - self.X_offset_)[:, self.active_mask_]
+        active = self.active_mask_
+        Xa = X[:, active] - self.X_offset_[active]
         var = 1.0 / self.alpha_ + np.sum((Xa @ self._sigma_factor.T) ** 2, axis=1)
         return y_mean, np.sqrt(var)
 
@@ -332,7 +338,12 @@ def _group_labels(groups):
     ndim = getattr(groups, "ndim", None)  # arrays, pandas Series/Index/DataFrame
     if ndim is not None and ndim != 1:
         raise ValueError(f"groups must be 1-D; got a {ndim}-D {type(groups).__name__}.")
-    labels = groups.tolist() if hasattr(groups, "tolist") else list(groups)
+    try:
+        labels = groups.tolist() if hasattr(groups, "tolist") else list(groups)
+    except TypeError:
+        raise ValueError(
+            f"groups must be a 1-D sequence of labels; got {type(groups).__name__}."
+        ) from None
     if not all(_is_hashable(label) for label in labels):
         raise ValueError("groups must be 1-D, with one hashable label per feature.")
     return labels
