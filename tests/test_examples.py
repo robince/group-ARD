@@ -21,7 +21,9 @@ def test_synthetic_example(tmp_path, monkeypatch):
     assert (tmp_path / "ard.png").stat().st_size > 0
     # Pooling within groups should not do worse than per-feature ARD here.
     group_est, group_r2 = results["group-ard"]
-    _, ard_r2 = results["ard"]
+    ard_est, ard_r2 = results["ard"]
+    assert group_est.group_lambda_.shape == (5,)
+    assert ard_est.group_lambda_.shape == (50,)
     assert group_r2 > 0.8
     assert group_r2 >= ard_r2
     sys.modules.pop("synthetic_groups", None)

@@ -6,9 +6,9 @@ scikit-learn compatible estimator.
 Group ARD is Bayesian linear regression in which features are partitioned into
 known groups and every feature in a group shares one prior variance. It sits
 between empirical-Bayes ridge (one variance for all features) and ARD (one per
-feature), in the same way that the group lasso sits between ridge and the lasso.
-Groups with no effect have their variance driven towards zero and can be pruned
-as a whole.
+feature). Like the group lasso, it selects or discards the coefficients of a group
+jointly: groups with no effect have their variance driven towards zero and can be
+pruned as a whole.
 
 ![Group ARD fit to synthetic grouped data](plots/group-ard.png)
 
@@ -26,7 +26,8 @@ default settings not pruned. The same fit with one group per feature
 pip install git+https://github.com/robince/group-ARD
 ```
 
-Requires Python 3.10 or later, scikit-learn 1.6 or later, NumPy and SciPy.
+Requires Python 3.10 or later, scikit-learn 1.6 or later, NumPy 1.22.4 or later
+and SciPy 1.9 or later.
 
 ## Quick start
 
@@ -100,8 +101,8 @@ gives exactly these fixed points; the `+2·shape` terms come from the log-scale
 hyperpriors. The group size enters through the sum of the `γ_j`, so no separate
 group-size factor is needed. If the numerator of the `α` update is not positive,
 which can happen when `n` is the sum of small weights, the always-positive EM
-update is used for that step instead. A group is pruned once `λ_g` exceeds
-`threshold_lambda`. Iteration stops when the L1 change in the coefficients falls
+update is used for that step instead. With `prior="GroupARD"` or `"ARD"`, a group
+is pruned once `λ_g` exceeds `threshold_lambda`; `prior="Ridge"` never prunes. Iteration stops when the L1 change in the coefficients falls
 below `tol`, and the posterior is then recomputed under the final
 hyperparameters, so `coef_`, `sigma_`, `alpha_` and `lambda_` always agree with
 each other.
@@ -184,8 +185,10 @@ and SciPy. It expects:
 Its `callback` receives the state after every iteration, which the synthetic
 example uses to plot `R²` per iteration.
 
-Each iteration factors whichever is smaller: a matrix the size of the active
-features (primal form), or one the size of the sample (dual, Woodbury form). The
+With `solver="auto"` (the default, and what the estimator uses), each iteration
+factors whichever is smaller: a matrix the size of the active features (primal
+form), or one the size of the sample (dual, Woodbury form). Forcing
+`solver="primal"` on a wide design forms a features × features matrix. The
 matrix is rescaled by the prior precisions so that all its eigenvalues are at
 least 1. When even that is badly conditioned, it switches to an SVD that keeps
 the identity term exact. The posterior covariance is also returned as a factor,

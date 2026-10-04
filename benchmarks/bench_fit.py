@@ -8,6 +8,9 @@ the directory that contains its ``groupard`` package, for example for 0.1.0::
 
     git archive <0.1.0 commit> src/groupard | tar -x -C /tmp/groupard-0.1.0
     uv run python benchmarks/bench_fit.py --reference-src /tmp/groupard-0.1.0/src
+    uv run python benchmarks/bench_fit.py --check --reference-src /tmp/groupard-0.1.0/src
+
+The second command checks that converged coefficients agree to within 1e-8.
 
 The reference version is skipped above 5000 features, because 0.1.0 forms a
 features x features matrix.
@@ -18,6 +21,7 @@ import importlib
 import sys
 import time
 import warnings
+from pathlib import Path
 
 import numpy as np
 from sklearn.exceptions import ConvergenceWarning
@@ -50,31 +54,55 @@ def best_of(fn, repeats):
     return min(times), result
 
 
-def check_agreement(estimator_max_features=None):
-    """Compare GroupARDRegression and fit_group_ard coefficients at tight tol."""
-    print("max |coef difference| between GroupARDRegression and fit_group_ard, tol=1e-10")
+def check_agreement(estimator_max_features=None, reference=None, tol=1e-8):
+    """Compare converged coefficients: estimator vs solver, and vs a reference version.
+
+    Returns True if every difference is below ``tol``.
+    """
+    ok = True
+    print(f"max |coef difference| at tol=1e-10 (pass if < {tol:g})")
     for n, p, size in CASES:
         if estimator_max_features is not None and p > estimator_max_features:
             continue
+        if reference is not None and p > DENSE_LIMIT:
+            continue
         X, y, groups = make_problem(n, p, size)
-        est = GroupARDRegression(groups=groups, tol=1e-10, max_iter=3000).fit(X, y)
+        kw = dict(groups=groups, tol=1e-10, max_iter=3000)
+        est = GroupARDRegression(**kw).fit(X, y)
         res = fit_group_ard(
             X - X.mean(axis=0), y - y.mean(), groups, tol=1e-10, max_iter=3000,
             alpha_init=1.0 / (np.var(y) + np.finfo(np.float64).eps),
         )
-        diff = np.abs(est.coef_ - res.coef).max()
-        same = np.array_equal(est.active_mask_, res.active)
-        print(f"  n={n} p={p}: {diff:.1e}, same active set: {same}, "
-              f"iterations {est.n_iter_} / {res.n_iter}")
+        diffs = {"solver": np.abs(est.coef_ - res.coef).max()}
+        if reference is not None:
+            ref = reference(**kw).fit(X, y)
+            diffs["reference"] = np.abs(est.coef_ - ref.coef_).max()
+            ref_iter = ref.n_iter_
+        line = ", ".join(f"vs {k} {v:.1e}" for k, v in diffs.items())
+        iters = f"iterations {est.n_iter_} (converged: {res.converged})"
+        if reference is not None:
+            iters += f", reference {ref_iter}"
+        print(f"  n={n} p={p}: {line}; {iters}")
+        ok &= all(v < tol for v in diffs.values())
+    print("PASS" if ok else "FAIL")
+    return ok
 
 
 def load_reference(src):
     """Import GroupARDRegression from another source tree, then restore ours."""
+    src = str(Path(src).resolve())
+    if not (Path(src) / "groupard" / "__init__.py").is_file():
+        raise SystemExit(f"--reference-src: no groupard package in {src}")
     ours = {k: sys.modules.pop(k) for k in list(sys.modules)
             if k == "groupard" or k.startswith("groupard.")}
     sys.path.insert(0, src)
     try:
-        return importlib.import_module("groupard").GroupARDRegression
+        module = importlib.import_module("groupard")
+        location = Path(module.__file__).resolve()
+        if not location.is_relative_to(src):
+            raise SystemExit(f"--reference-src: imported {location}, not from {src}")
+        print(f"reference: {location}")
+        return module.GroupARDRegression
     finally:
         sys.path.remove(src)
         for k in [k for k in sys.modules if k == "groupard" or k.startswith("groupard.")]:
@@ -136,6 +164,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     limit = None if args.estimator_max_features < 0 else args.estimator_max_features
     if args.check:
-        check_agreement(limit)
+        reference = load_reference(args.reference_src) if args.reference_src else None
+        sys.exit(0 if check_agreement(limit, reference) else 1)
     else:
         main(args.max_iter, args.repeats, limit, args.reference_src)

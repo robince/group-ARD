@@ -61,6 +61,7 @@ later. See `IMPLEMENTATION_PLAN.md` for the design and `REVIEW.md` and
 
 ### Packaging
 
-- Requires scikit-learn 1.6 or later (previously 1.7.2), and declares NumPy and
-  SciPy directly. CI tests scikit-learn 1.6.1 to 1.9.1, the minimum dependency
+- Requires scikit-learn 1.6 or later (previously 1.7.2), and declares NumPy
+  (1.22.4 or later) and SciPy (1.9 or later; 1.8 crashes inside its bundled
+  OpenBLAS on Apple Silicon) directly. CI tests scikit-learn 1.6.1 to 1.9.1, the minimum dependency
   versions, the built wheel, and scikit-learn pre-releases weekly.
