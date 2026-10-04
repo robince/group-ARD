@@ -2,9 +2,20 @@
 
 Run from the repository root: ``uv run python benchmarks/bench_fit.py``.
 Not part of the test suite. The cases match IMPLEMENTATION_PLAN.md.
+
+To compare with another version of the package, extract its source and pass
+the directory that contains its ``groupard`` package, for example for 0.1.0::
+
+    git archive <0.1.0 commit> src/groupard | tar -x -C /tmp/groupard-0.1.0
+    uv run python benchmarks/bench_fit.py --reference-src /tmp/groupard-0.1.0/src
+
+The reference version is skipped above 5000 features, because 0.1.0 forms a
+features x features matrix.
 """
 
 import argparse
+import importlib
+import sys
 import time
 import warnings
 
@@ -57,13 +68,32 @@ def check_agreement(estimator_max_features=None):
               f"iterations {est.n_iter_} / {res.n_iter}")
 
 
-def main(max_iter=100, repeats=3, estimator_max_features=None):
+def load_reference(src):
+    """Import GroupARDRegression from another source tree, then restore ours."""
+    ours = {k: sys.modules.pop(k) for k in list(sys.modules)
+            if k == "groupard" or k.startswith("groupard.")}
+    sys.path.insert(0, src)
+    try:
+        return importlib.import_module("groupard").GroupARDRegression
+    finally:
+        sys.path.remove(src)
+        for k in [k for k in sys.modules if k == "groupard" or k.startswith("groupard.")]:
+            del sys.modules[k]
+        sys.modules.update(ours)
+
+
+def main(max_iter=100, repeats=3, estimator_max_features=None, reference_src=None):
+    reference = load_reference(reference_src) if reference_src else None
     print(f"max_iter={max_iter}, tol=0, best of {repeats} (- = skipped)")
-    header = ["n", "p", "groups", "estimator", "auto", "primal", "dual", "active"]
+    header = ["n", "p", "groups", "reference", "estimator", "auto", "primal", "dual",
+              "active"]
     print("".join(f"{h:>11}" for h in header))
     for n, p, size in CASES:
         X, y, groups = make_problem(n, p, size)
         row = {}
+        if reference is not None and p <= DENSE_LIMIT:
+            ref = reference(groups=groups, max_iter=max_iter, tol=0.0)
+            row["reference"], _ = best_of(lambda: ref.fit(X, y), repeats)
         if estimator_max_features is None or p <= estimator_max_features:
             est = GroupARDRegression(groups=groups, max_iter=max_iter, tol=0.0)
             row["estimator"], _ = best_of(lambda: est.fit(X, y), repeats)
@@ -79,7 +109,7 @@ def main(max_iter=100, repeats=3, estimator_max_features=None):
             if solver == "auto":
                 active = int(res.active.sum())
         cells = [n, p, p // size]
-        cells += [f"{row[k]:.3f}s" if k in row else "-" for k in header[3:7]]
+        cells += [f"{row[k]:.3f}s" if k in row else "-" for k in header[3:8]]
         cells.append(active)
         print("".join(f"{c:>11}" for c in cells))
 
@@ -96,6 +126,10 @@ if __name__ == "__main__":
         "benchmarking 0.1.0, which forms a p x p matrix",
     )
     parser.add_argument(
+        "--reference-src", default=None,
+        help="directory containing another version's groupard package to time alongside",
+    )
+    parser.add_argument(
         "--check", action="store_true",
         help="instead of timing, check that the estimator and solver agree",
     )
@@ -104,4 +138,4 @@ if __name__ == "__main__":
     if args.check:
         check_agreement(limit)
     else:
-        main(args.max_iter, args.repeats, limit)
+        main(args.max_iter, args.repeats, limit, args.reference_src)

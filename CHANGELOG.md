@@ -55,9 +55,9 @@ later. See `IMPLEMENTATION_PLAN.md` for the design and `REVIEW.md` and
 
 - The Gram matrix is computed once, the group updates are vectorised, and the
   posterior uses a feature-space or sample-space factorisation, whichever is
-  smaller. Fits are 20 to 200 times faster on the benchmark cases, and problems
-  with many more features than samples no longer need a features × features
-  matrix during iterations.
+  smaller. On the benchmark cases in the README, fits are 22 to 230 times
+  faster, and problems with many more features than samples no longer need a
+  features × features matrix during iterations.
 
 ### Packaging
 

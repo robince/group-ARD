@@ -14,8 +14,10 @@ as a whole.
 
 The figure comes from [`examples/synthetic_groups.py`](examples/synthetic_groups.py).
 Five groups share a prior variance each, and groups 1 and 3 have no effect. Group
-ARD pools the evidence within each group, so its prior standard deviations (lower
-left) sit close to the true values. The same fit with one group per feature
+ARD pools the evidence within each group: for the three groups with an effect,
+the estimated prior standard deviation (lower left) is close to the true one, and
+the two groups with no effect are shrunk (to 0.02 and 0.3), though with the
+default settings not pruned. The same fit with one group per feature
 ([`plots/ard.png`](plots/ard.png)) scatters much more within each group.
 
 ## Installation
@@ -55,56 +57,88 @@ give the two limiting cases directly.
 
 ## The model
 
-For centred data, with `g(j)` the group of feature `j`:
+With `g(j)` the group of feature `j`:
 
-- likelihood: `y ~ N(X w, 1/α)`, with a flat prior on the intercept;
+- likelihood: `y ~ N(b + X w, 1/α)`;
 - prior: `w_j ~ N(0, 1/λ_{g(j)})`;
-- hyperpriors: `Gamma(alpha_1, alpha_2)` on `α` and `Gamma(lambda_1, lambda_2)` on
-  each `λ_g`, as in `BayesianRidge` and `ARDRegression`.
+- the intercept `b` is not regularised. As in scikit-learn's linear models, it is
+  handled by centring `X` and `y` on their (weighted) means before fitting, and
+  the hyperparameters are then estimated from the centred data with `n` (the sum
+  of the weights) observations. This is a plug-in convention: integrating `b` out
+  under a flat prior would instead use `n − 1` in the noise update.
 
-`α` and the `λ_g` are estimated by maximising the evidence (type-II maximum
-likelihood) with MacKay's fixed-point updates. Writing `Σ` and `μ` for the
-posterior covariance and mean, and `γ_j = 1 − λ_{g(j)} Σ_jj` for how well
-weight `j` is determined by the data:
+The noise precision `α` and the group precisions `λ_g` are estimated by
+maximising
+
+```
+L(α, λ) = log p(y | α, λ)
+          + alpha_1·log α − alpha_2·α
+          + Σ_{active groups g} (lambda_1·log λ_g − lambda_2·λ_g)
+```
+
+The first term is the log evidence (marginal likelihood) of the centred data.
+The other terms are Gamma hyperpriors with shape and rate `(alpha_1, alpha_2)`
+and `(lambda_1, lambda_2)`, written as densities over `log α` and `log λ_g`:
+a Gamma density for a precision `τ` becomes `τ^shape·exp(−rate·τ)` over `log τ`,
+because of the Jacobian of the change of variables (Tipping 2001, Appendix A).
+This is scikit-learn's convention for `BayesianRidge` and `ARDRegression`. The
+defaults (1e-6) make the hyperpriors nearly flat, so `L` is then close to plain
+type-II maximum likelihood. `scores_` (with `compute_score=True`) records `L`,
+including the constant `−(n/2)·log 2π`.
+
+`L` is maximised with MacKay's fixed-point updates. Writing `Σ` and `μ` for the
+posterior covariance and mean of the weights, and `γ_j = 1 − λ_{g(j)} Σ_jj` for
+how well weight `j` is determined by the data (between 0 and 1):
 
 ```
 λ_g ← (Σ_{j∈g} γ_j + 2·lambda_1) / (Σ_{j∈g} μ_j² + 2·lambda_2)
 α   ← (n − Σ_j γ_j + 2·alpha_1) / (‖y − Xμ‖² + 2·alpha_2)
 ```
 
-The group size enters through the sum of the `γ_j`, so no separate group-size
-factor is needed. The `+2·shape` terms come from placing the Gamma hyperpriors on
-the log precisions (Tipping 2001, Appendix A), which is also scikit-learn's
-convention. A group is pruned once `λ_g` exceeds `threshold_lambda`. Iteration
-stops when the L1 change in the coefficients falls below `tol`, and the posterior
-is then recomputed under the final hyperparameters, so `coef_`, `sigma_`,
-`alpha_` and `lambda_` always agree with each other.
+Setting the derivatives of `L` with respect to `log λ_g` and `log α` to zero
+gives exactly these fixed points; the `+2·shape` terms come from the log-scale
+hyperpriors. The group size enters through the sum of the `γ_j`, so no separate
+group-size factor is needed. If the numerator of the `α` update is not positive,
+which can happen when `n` is the sum of small weights, the always-positive EM
+update is used for that step instead. A group is pruned once `λ_g` exceeds
+`threshold_lambda`. Iteration stops when the L1 change in the coefficients falls
+below `tol`, and the posterior is then recomputed under the final
+hyperparameters, so `coef_`, `sigma_`, `alpha_` and `lambda_` always agree with
+each other.
 
 ## Relation to scikit-learn
 
-| GroupARDRegression | scikit-learn equivalent |
+| GroupARDRegression | Same model and updates as |
 |---|---|
 | `prior="Ridge"` | `BayesianRidge` |
 | `prior="ARD"`, or `groups=None` | `ARDRegression` |
 | `groups=` one label per feature | none |
 
 The parameter and attribute names follow those estimators: `alpha_` is the noise
-precision, `lambda_` the per-feature weight precision, `sigma_` the posterior
-covariance of the active features (as in `ARDRegression`), and `scores_` the log
-evidence per iteration when `compute_score=True`. Further attributes are
+precision, `lambda_` the per-feature weight precision, and `sigma_` the posterior
+covariance of the active features (as in `ARDRegression`). Further attributes are
 `group_lambda_`, `groups_` and `active_mask_`. The test suite checks the two
-equivalences numerically, including fits stopped after one iteration. The known
-differences are all on scikit-learn's side:
+equivalences numerically, including fits stopped after one iteration. Remaining
+differences in implementation and output:
 
-- `BayesianRidge` computes its final `scores_` entry from the previous
-  iteration's coefficients with the new residual; we use the final posterior.
-- `predict(return_std=True)` centres `X` before the quadratic form, as
-  `BayesianRidge` does from version 1.9. Earlier `BayesianRidge`, and
-  `ARDRegression`, do not centre.
-- Before 1.7, `BayesianRidge`'s `sigma_` was wrong when there were fewer samples
-  than features, and its sample weights counted rows rather than total weight.
-- For more features than samples, `ARDRegression`'s coefficients can be several
-  digits less accurate than ours.
+- **Scores.** Our `scores_` has `n_iter_ + 1` entries: `L` for the posterior at
+  the start of each iteration, then for the final posterior. `BayesianRidge`
+  matches except for its last entry, which pairs the previous iteration's
+  coefficients with the new residual. `ARDRegression` scores after updating the
+  hyperparameters but before recomputing the posterior, so its `scores_` are not
+  comparable.
+- **Predictive standard deviation.** `predict(return_std=True)` centres `X`
+  before the quadratic form, as `BayesianRidge` does from scikit-learn 1.9.
+  Earlier `BayesianRidge`, and `ARDRegression`, use uncentred `X`, so they differ
+  when there is an intercept.
+- **Older scikit-learn.** Before 1.7, `BayesianRidge`'s `sigma_` was wrong when
+  there were fewer samples than features, and its sample weights counted rows
+  rather than total weight.
+- **Accuracy.** With more features than samples, `ARDRegression`'s coefficients
+  can differ from the exact posterior mean in the sixth significant digit; ours
+  agree to about 1e-14 in the tested case.
+- **Edge cases.** When every group is pruned, `alpha_` is set to its optimum for
+  the empty model; `ARDRegression` keeps its last update.
 
 ## What the prior assumes
 
@@ -139,9 +173,16 @@ differences are all on scikit-learn's side:
 ## The solver
 
 `fit_group_ard(X, y, groups, ...)` is the underlying solver. It uses only NumPy
-and SciPy and takes data that are already centred (and, with weights, scaled by
-the square root of the weights). Its `callback` receives the state after every
-iteration, which the synthetic example uses to plot `R²` per iteration.
+and SciPy. It expects:
+
+- `X` and `y` already centred on their (weighted) means;
+- with sample weights `w`, rows of the centred `X` and `y` multiplied by `√w`,
+  and `n_eff=w.sum()` passed explicitly (the default, the number of rows, is
+  right only without weights);
+- `groups` as integer codes `0 .. n_groups − 1`.
+
+Its `callback` receives the state after every iteration, which the synthetic
+example uses to plot `R²` per iteration.
 
 Each iteration factors whichever is smaller: a matrix the size of the active
 features (primal form), or one the size of the sample (dual, Woodbury form). The
@@ -149,17 +190,22 @@ matrix is rescaled by the prior precisions so that all its eigenvalues are at
 least 1. When even that is badly conditioned, it switches to an SVD that keeps
 the identity term exact. The posterior covariance is also returned as a factor,
 which `predict(return_std=True)` uses so that predictive variances stay accurate
-when posterior variances span many orders of magnitude.
+when posterior variances span many orders of magnitude. The iterations never form
+a features × features matrix when there are more features than samples, but the
+returned `sigma_` needs memory proportional to the square of the number of
+active features.
 
-Timings for 100 iterations on one laptop
-([`benchmarks/bench_fit.py`](benchmarks/bench_fit.py)):
+Timings for `GroupARDRegression(groups=...).fit` with `max_iter=100, tol=0`, best
+of 3, on an Apple M1 Max (Python 3.13, NumPy 2.3, SciPy 1.16, scikit-learn 1.7.2,
+default BLAS threads), from
+`benchmarks/bench_fit.py --reference-src <0.1.0 source>`:
 
-| samples × features (groups) | 0.1.0 | 0.2.0 |
-|---|---|---|
-| 300 × 600 (60) | 4.8 s | 0.11 s |
-| 200 × 1500 (100) | 17 s | 0.08 s |
-| 2000 × 400 (40) | 0.59 s | 0.03 s |
-| 500 × 20000 (2000) | not run: needs a 3.2 GB matrix | 0.67 s |
+| samples × features (groups) | 0.1.0 | 0.2.0 | speed-up |
+|---|---|---|---|
+| 300 × 600 (60) | 4.72 s | 0.117 s | 40× |
+| 200 × 1500 (100) | 17.7 s | 0.077 s | 230× |
+| 2000 × 400 (40) | 0.590 s | 0.027 s | 22× |
+| 500 × 20000 (2000) | not run: needs a 3.2 GB matrix | 0.632 s | |
 
 ## Development
 

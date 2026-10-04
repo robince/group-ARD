@@ -93,6 +93,9 @@ def group_bands(ax, groups):
 
 def plot_fit(title, X, y, groups, fit_groups, coef, prior_var, train, path):
     est = GroupARDRegression(groups=fit_groups).fit(X[train], y[train])
+    test_r2 = est.score(X[~train], y[~train])
+    # Per-iteration diagnostics; the estimator's final posterior is recomputed
+    # after the last iteration, so its score is reported separately.
     trace = r_squared_trace(X, y, train, est.groups_)
     null = prior_var == 0
     colors = np.where(null, NULL, SIGNAL)
@@ -158,13 +161,13 @@ def plot_fit(title, X, y, groups, fit_groups, coef, prior_var, train, path):
     ax.set_ylim(0, 1)
     ax.set_xlabel("iteration", color=INK_SECONDARY, fontsize=9)
     ax.set_ylabel("$R^2$", color=INK_SECONDARY, fontsize=9)
-    ax.set_title(f"Variance explained (final test $R^2$ = {trace[-1, 1]:.2f})", color=INK,
-                 fontsize=10, loc="left")
+    ax.set_title(f"Variance explained by iteration (fitted model: test $R^2$ = {test_r2:.2f})",
+                 color=INK, fontsize=10, loc="left")
 
     fig.tight_layout()
     fig.savefig(path, dpi=150, facecolor=SURFACE)
     plt.close(fig)
-    return est, trace
+    return est, test_r2
 
 
 def main(out_dir: Path = Path("plots")) -> dict:
@@ -175,10 +178,10 @@ def main(out_dir: Path = Path("plots")) -> dict:
         ("group-ard", groups, "Group ARD: one prior variance per group"),
         ("ard", np.arange(groups.size), "ARD: one prior variance per feature"),
     ):
-        est, trace = plot_fit(title, X, y, groups, fit_groups, coef, prior_var, train,
-                              out_dir / f"{name}.png")
-        results[name] = (est, trace)
-        print(f"{name}: test R^2 = {trace[-1, 1]:.3f}, "
+        est, test_r2 = plot_fit(title, X, y, groups, fit_groups, coef, prior_var, train,
+                                out_dir / f"{name}.png")
+        results[name] = (est, test_r2)
+        print(f"{name}: test R^2 = {test_r2:.3f}, "
               f"{est.active_mask_.sum()} of {groups.size} features kept "
               f"-> {out_dir / f'{name}.png'}")
     return results
