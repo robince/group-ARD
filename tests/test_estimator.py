@@ -7,7 +7,7 @@ import pytest
 import sklearn
 from numpy.testing import assert_allclose
 from sklearn.exceptions import ConvergenceWarning
-from sklearn.model_selection import GridSearchCV, cross_val_score, cross_validate
+from sklearn.model_selection import GridSearchCV, KFold, cross_val_score, cross_validate
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -74,14 +74,20 @@ def test_invalid_sample_weight(sample_weight, match):
 def test_sample_weight_routing():
     X, y = _data(n_samples=60)
     sw = np.random.RandomState(3).uniform(0.5, 2.0, len(y))
+    cv = KFold(3)
     with sklearn.config_context(enable_metadata_routing=True):
         est = (
             GroupARDRegression(prior="ARD")
             .set_fit_request(sample_weight=True)
             .set_score_request(sample_weight=False)
         )
-        scores = cross_validate(est, X, y, cv=3, params={"sample_weight": sw})
-    assert np.all(np.isfinite(scores["test_score"]))
+        result = cross_validate(
+            est, X, y, cv=cv, params={"sample_weight": sw}, return_estimator=True
+        )
+    # Each fold's model must equal a manual fit with that fold's weights.
+    for fitted, (train, _) in zip(result["estimator"], cv.split(X)):
+        manual = GroupARDRegression(prior="ARD").fit(X[train], y[train], sample_weight=sw[train])
+        _assert_same_fit(fitted, manual)
 
 
 # Inputs and preprocessing ---------------------------------------------------
@@ -101,6 +107,27 @@ def test_copy_x_false_gives_the_same_fit():
     X, y = _data()
     a = GroupARDRegression(copy_X=True).fit(X, y)
     b = GroupARDRegression(copy_X=False).fit(X.copy(), y)
+    _assert_same_fit(a, b)
+
+
+@pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
+@pytest.mark.parametrize("max_iter", [2, 300])
+def test_y_sharing_memory_with_x(max_iter):
+    # With copy_X=False, X is centred in place; a y that is a view of X must not
+    # be changed by that.
+    X, y = _data()
+    X[:, -1] = y
+    ref = GroupARDRegression(max_iter=max_iter).fit(X.copy(), y.copy())
+    X_shared = X.copy()
+    est = GroupARDRegression(max_iter=max_iter, copy_X=False).fit(X_shared, X_shared[:, -1])
+    _assert_same_fit(est, ref)
+
+
+def test_float32_target_is_used_in_float64():
+    X, y = _data()
+    y32 = (1e20 * y).astype(np.float32)
+    a = GroupARDRegression(prior="ARD").fit(X, y32)
+    b = GroupARDRegression(prior="ARD").fit(X, y32.astype(np.float64))
     _assert_same_fit(a, b)
 
 
@@ -130,6 +157,26 @@ def test_group_attributes():
     assert_allclose(est.groups_, [1, 1, 0, 0, 2, 2])
     assert est.group_lambda_.shape == (3,)
     assert_allclose(est.lambda_, est.group_lambda_[est.groups_])
+
+
+def test_labels_that_print_alike_stay_distinct():
+    X, y = _data()
+    est = GroupARDRegression(groups=[1, 1, "1", "1", 2.5, 2.5]).fit(X, y)
+    assert len(np.unique(est.groups_)) == 3
+    assert est.groups_[0] != est.groups_[2]
+
+
+def test_unorderable_labels_use_first_appearance():
+    X, y = _data()
+    est = GroupARDRegression(groups=[2j, 2j, 1j, 1j, 3j, 3j]).fit(X, y)
+    assert_allclose(est.groups_, [0, 0, 1, 1, 2, 2])
+
+
+@pytest.mark.parametrize("groups", ["aabbcc", [[0, 0, 1, 1, 2, 2]], [[0], [0], [1], [1], [2], [2]]])
+def test_malformed_groups_raise(groups):
+    X, y = _data()
+    with pytest.raises(ValueError, match="groups must be"):
+        GroupARDRegression(groups=groups).fit(X, y)
 
 
 @pytest.mark.parametrize("prior", ["ARD", "Ridge"])
@@ -180,6 +227,20 @@ def test_return_std_matches_posterior_formula():
     assert np.all(np.isfinite(std))
     assert_allclose(std, expected, rtol=1e-10)
     assert_allclose(mean, est.predict(X_test))
+
+
+def test_return_std_is_accurate_at_extreme_scale():
+    # Posterior variances spanning ~1e19 in a direction that mixes features: a
+    # dense quadratic form with sigma_ loses the small one (giving ~1.000e-3
+    # here instead of ~1.155e-3); the covariance factor keeps it.
+    A = 2.0**30
+    X = np.array([[A, A], [-A, -A], [A, A]])
+    y = np.array([1.0, -1.0, 1.0])
+    est = GroupARDRegression(prior="Ridge", fit_intercept=False).fit(X, y)
+    lam, alpha = est.lambda_[0], est.alpha_
+    # X'X = 3 A^2 [[1, 1], [1, 1]], so along x = [A, A]: x' sigma x = 2 A^2 / (lam + 6 alpha A^2).
+    expected = np.sqrt(1 / alpha + 2 * A**2 / (lam + 6 * alpha * A**2))
+    assert_allclose(est.predict(X[:1], return_std=True)[1], expected, rtol=1e-8)
 
 
 def test_return_std_when_everything_is_pruned():

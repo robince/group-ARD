@@ -32,8 +32,9 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         precision; ``'Ridge'`` uses one precision for all features and never
         prunes (empirical-Bayes ridge, as in ``BayesianRidge``).
     groups : array-like of shape (n_features,), default=None
-        Group label of each feature, of any sortable type. Only used with
-        ``prior='GroupARD'``; ``None`` puts each feature in its own group.
+        Group label of each feature, of any hashable type; labels that compare
+        equal are the same group. Only used with ``prior='GroupARD'``; ``None``
+        puts each feature in its own group.
     extend_groups : bool, default=False
         If the number of labels differs from the number of features, truncate
         the labels, or put the extra features into one new group, instead of
@@ -80,7 +81,8 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         Features that were not pruned.
     groups_ : ndarray of shape (n_features,)
         Integer group code of each feature, ``0 .. n_groups - 1``, in sorted
-        order of the labels.
+        order of the labels, or in order of first appearance if the labels
+        cannot be sorted.
     scores_ : ndarray of shape (n_iter_ + 1,)
         Log evidence plus log hyperprior at each iteration and for the final
         posterior, if ``compute_score=True``; otherwise empty.
@@ -159,6 +161,9 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
             y_numeric=True,
             ensure_min_samples=2,
         )
+        # Always work on a float64 copy of y: it may share memory with X, which
+        # is modified in place when copy_X=False.
+        y = np.array(y, dtype=np.float64, copy=True)
         n_features = X.shape[1]
         sample_weight = _check_sample_weight(sample_weight, X.shape[0])
         groups = self._group_codes(n_features)
@@ -176,10 +181,9 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         if self.fit_intercept:
             X_offset = np.average(X, axis=0, weights=sample_weight)
             X -= X_offset
-            y = y - y_mean
+            y -= y_mean
         else:
             X_offset = np.zeros(n_features)
-            y = y.astype(np.float64, copy=True)
         if sample_weight is not None:
             sqrt_sw = np.sqrt(sample_weight)
             X *= sqrt_sw[:, None]
@@ -298,24 +302,50 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         if self.groups is None:
             return np.arange(n_features, dtype=np.intp)
 
-        labels = np.asarray(self.groups)
-        if labels.ndim != 1:
-            raise ValueError(f"groups must be 1-D; got an array of shape {labels.shape}.")
-        n_labels = labels.shape[0]
+        labels = _group_labels(self.groups)
+        n_labels = len(labels)
         if n_labels != n_features and not self.extend_groups:
             raise ValueError(
                 f"groups has {n_labels} labels but X has {n_features} features; "
                 "set extend_groups=True to truncate or extend the labels."
             )
         labels = labels[:n_features]
-        codes = np.unique(labels, return_inverse=True)[1].reshape(-1).astype(np.intp)
+        try:
+            ordered = sorted(set(labels))
+        except TypeError:  # labels of mixed or unorderable types
+            ordered = list(dict.fromkeys(labels))
+        code_of = {label: code for code, label in enumerate(ordered)}
+        codes = np.array([code_of[label] for label in labels], dtype=np.intp)
         if codes.size < n_features:
             # Put the extra features into one new group.
-            new_code = codes.max() + 1 if codes.size else 0
+            new_code = len(ordered)
             codes = np.concatenate(
                 [codes, np.full(n_features - codes.size, new_code, dtype=np.intp)]
             )
         return codes
+
+
+def _group_labels(groups):
+    """Return the group labels as a list of hashable scalars, rejecting 2-D input."""
+    if isinstance(groups, np.ndarray):
+        if groups.ndim != 1:
+            raise ValueError(f"groups must be 1-D; got an array of shape {groups.shape}.")
+        return groups.tolist()
+    if isinstance(groups, (str, bytes)):
+        raise ValueError("groups must be a sequence of labels, not a single string.")
+    labels = list(groups)
+    for label in labels:
+        if isinstance(label, (list, tuple, np.ndarray)) or not _is_hashable(label):
+            raise ValueError("groups must be 1-D, with one hashable label per feature.")
+    return labels
+
+
+def _is_hashable(value):
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
 
 
 def _check_number(name, value, kind, low, open_low=False):

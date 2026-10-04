@@ -114,3 +114,32 @@ def test_parity_runs_hit_the_iteration_limit():
     X, y = _problem(100, 8)
     with pytest.warns(ConvergenceWarning):
         GroupARDRegression(prior="Ridge", max_iter=1).fit(X, y)
+
+
+def _log_objective(X, y, lam, alpha, active, hyper=(1e-6,) * 4):
+    """Log evidence plus log hyperprior of the ARD model, computed directly."""
+    alpha_1, alpha_2, lambda_1, lambda_2 = hyper
+    n = len(y)
+    Xa, d = X[:, active], lam[active]
+    C = np.eye(n) / alpha + (Xa / d) @ Xa.T
+    evidence = -0.5 * (n * np.log(2 * np.pi) + np.linalg.slogdet(C)[1]
+                       + y @ np.linalg.solve(C, y))
+    prior = np.sum(lambda_1 * np.log(d) - lambda_2 * d) + alpha_1 * np.log(alpha) - alpha_2 * alpha
+    return evidence + prior
+
+
+def test_ard_scores_follow_the_evidence_formula():
+    # ARDRegression scores after updating the hyperparameters but before
+    # recomputing the posterior, so scores_ cannot be compared with it; check
+    # the first and final entries against a direct evidence computation instead.
+    X, y = _problem(60, 12, seed=5)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    est = GroupARDRegression(prior="ARD", compute_score=True, fit_intercept=False).fit(X, y)
+    assert 0 < est.active_mask_.sum() < X.shape[1]  # pruning happened
+    lam0 = np.ones(X.shape[1])
+    alpha0 = 1.0 / (np.var(y) + np.finfo(np.float64).eps)
+    assert_allclose(est.scores_[0], _log_objective(X, y, lam0, alpha0, lam0 > 0), rtol=1e-10)
+    assert_allclose(
+        est.scores_[-1], _log_objective(X, y, est.lambda_, est.alpha_, est.active_mask_),
+        rtol=1e-10,
+    )
