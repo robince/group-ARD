@@ -6,8 +6,10 @@ Not part of the test suite. The cases match IMPLEMENTATION_PLAN.md.
 
 import argparse
 import time
+import warnings
 
 import numpy as np
+from sklearn.exceptions import ConvergenceWarning
 
 from groupard import GroupARDRegression, fit_group_ard
 
@@ -37,7 +39,7 @@ def best_of(fn, repeats):
     return min(times), result
 
 
-def check_agreement(estimator_max_features=DENSE_LIMIT):
+def check_agreement(estimator_max_features=None):
     """Compare GroupARDRegression and fit_group_ard coefficients at tight tol."""
     print("max |coef difference| between GroupARDRegression and fit_group_ard, tol=1e-10")
     for n, p, size in CASES:
@@ -55,7 +57,7 @@ def check_agreement(estimator_max_features=DENSE_LIMIT):
               f"iterations {est.n_iter_} / {res.n_iter}")
 
 
-def main(max_iter=100, repeats=3, estimator_max_features=DENSE_LIMIT):
+def main(max_iter=100, repeats=3, estimator_max_features=None):
     print(f"max_iter={max_iter}, tol=0, best of {repeats} (- = skipped)")
     header = ["n", "p", "groups", "estimator", "auto", "primal", "dual", "active"]
     print("".join(f"{h:>11}" for h in header))
@@ -83,13 +85,15 @@ def main(max_iter=100, repeats=3, estimator_max_features=DENSE_LIMIT):
 
 
 if __name__ == "__main__":
+    # The timings use tol=0 to run exactly max_iter iterations.
+    warnings.simplefilter("ignore", ConvergenceWarning)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-iter", type=int, default=100)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
-        "--estimator-max-features", type=int, default=DENSE_LIMIT,
-        help="skip GroupARDRegression on larger cases (0.1.0 forms a p x p matrix); "
-        "pass -1 for no limit",
+        "--estimator-max-features", type=int, default=-1,
+        help="skip GroupARDRegression on larger cases (-1: no limit); use 5000 when "
+        "benchmarking 0.1.0, which forms a p x p matrix",
     )
     parser.add_argument(
         "--check", action="store_true",

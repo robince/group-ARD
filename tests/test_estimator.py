@@ -1,0 +1,234 @@
+"""Behaviour of the GroupARDRegression estimator."""
+
+import warnings
+
+import numpy as np
+import pytest
+import sklearn
+from numpy.testing import assert_allclose
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.model_selection import GridSearchCV, cross_val_score, cross_validate
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+from groupard import GroupARDRegression
+
+
+def _data(n_samples=80, n_features=6, seed=0, noise=0.3):
+    rng = np.random.RandomState(seed)
+    X = rng.randn(n_samples, n_features) + 1.0
+    coef = np.zeros(n_features)
+    coef[:3] = [1.5, -2.0, 0.5]
+    y = X @ coef + noise * rng.randn(n_samples) + 3.0
+    return X, y
+
+
+def _assert_same_fit(a, b, rtol=1e-8):
+    assert a.n_iter_ == b.n_iter_
+    assert_allclose(a.coef_, b.coef_, rtol=rtol, atol=1e-12)
+    assert_allclose(a.intercept_, b.intercept_, rtol=rtol)
+    assert_allclose(a.alpha_, b.alpha_, rtol=rtol)
+    assert_allclose(a.lambda_, b.lambda_, rtol=rtol)
+    assert_allclose(a.sigma_, b.sigma_, rtol=rtol, atol=1e-14)
+
+
+# Sample weights ------------------------------------------------------------
+
+
+@pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
+@pytest.mark.parametrize("max_iter", [2, 300])
+@pytest.mark.parametrize("fit_intercept", [True, False])
+def test_integer_weights_equal_repeated_rows(max_iter, fit_intercept):
+    # Non-uniform weights exercise the weighted means and variance used to
+    # initialise alpha; max_iter=2 stops before convergence could hide errors.
+    X, y = _data(seed=1)
+    sw = np.random.RandomState(2).randint(1, 4, size=len(y))
+    kw = dict(groups=[0, 0, 1, 1, 2, 2], max_iter=max_iter, fit_intercept=fit_intercept)
+    wtd = GroupARDRegression(**kw).fit(X, y, sample_weight=sw)
+    rep = GroupARDRegression(**kw).fit(np.repeat(X, sw, axis=0), np.repeat(y, sw))
+    _assert_same_fit(wtd, rep)
+
+
+def test_scalar_weight_is_broadcast():
+    X, y = _data()
+    a = GroupARDRegression(prior="ARD").fit(X, y, sample_weight=3.0)
+    b = GroupARDRegression(prior="ARD").fit(X, y, sample_weight=np.full(len(y), 3.0))
+    _assert_same_fit(a, b)
+
+
+@pytest.mark.parametrize(
+    "sample_weight, match",
+    [
+        (np.ones(5), "shape"),
+        (-np.ones(80), "non-negative"),
+        (np.r_[np.nan, np.ones(79)], "finite"),
+        (np.zeros(80), "non-zero"),
+    ],
+)
+def test_invalid_sample_weight(sample_weight, match):
+    X, y = _data()
+    with pytest.raises(ValueError, match=match):
+        GroupARDRegression().fit(X, y, sample_weight=sample_weight)
+
+
+def test_sample_weight_routing():
+    X, y = _data(n_samples=60)
+    sw = np.random.RandomState(3).uniform(0.5, 2.0, len(y))
+    with sklearn.config_context(enable_metadata_routing=True):
+        est = (
+            GroupARDRegression(prior="ARD")
+            .set_fit_request(sample_weight=True)
+            .set_score_request(sample_weight=False)
+        )
+        scores = cross_validate(est, X, y, cv=3, params={"sample_weight": sw})
+    assert np.all(np.isfinite(scores["test_score"]))
+
+
+# Inputs and preprocessing ---------------------------------------------------
+
+
+@pytest.mark.parametrize("sample_weight", [None, "weights"])
+def test_copy_x_true_leaves_input_unchanged(sample_weight):
+    X, y = _data()
+    sw = np.random.RandomState(4).uniform(0.5, 2.0, len(y)) if sample_weight else None
+    X_before, y_before = X.copy(), y.copy()
+    GroupARDRegression(copy_X=True).fit(X, y, sample_weight=sw)
+    assert_allclose(X, X_before)
+    assert_allclose(y, y_before)
+
+
+def test_copy_x_false_gives_the_same_fit():
+    X, y = _data()
+    a = GroupARDRegression(copy_X=True).fit(X, y)
+    b = GroupARDRegression(copy_X=False).fit(X.copy(), y)
+    _assert_same_fit(a, b)
+
+
+def test_intercept_is_weighted_mean_residual():
+    X, y = _data()
+    sw = np.random.RandomState(5).uniform(0.5, 2.0, len(y))
+    est = GroupARDRegression().fit(X, y, sample_weight=sw)
+    assert_allclose(est.X_offset_, np.average(X, axis=0, weights=sw))
+    expected = np.average(y, weights=sw) - est.X_offset_ @ est.coef_
+    assert_allclose(est.intercept_, expected)
+
+
+def test_no_intercept():
+    X, y = _data()
+    est = GroupARDRegression(fit_intercept=False).fit(X, y)
+    assert est.intercept_ == 0.0
+    assert np.all(est.X_offset_ == 0.0)
+    assert_allclose(est.predict(X), X @ est.coef_)
+
+
+# Groups --------------------------------------------------------------------
+
+
+def test_group_attributes():
+    X, y = _data()
+    est = GroupARDRegression(groups=["b", "b", "a", "a", "c", "c"]).fit(X, y)
+    assert_allclose(est.groups_, [1, 1, 0, 0, 2, 2])
+    assert est.group_lambda_.shape == (3,)
+    assert_allclose(est.lambda_, est.group_lambda_[est.groups_])
+
+
+@pytest.mark.parametrize("prior", ["ARD", "Ridge"])
+def test_groups_conflict_with_prior(prior):
+    X, y = _data()
+    with pytest.raises(ValueError, match="groups must be None"):
+        GroupARDRegression(prior=prior, groups=np.zeros(6)).fit(X, y)
+
+
+# Parameters ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "params, name",
+    [
+        ({"prior": "Lasso"}, "prior"),
+        ({"max_iter": 1.5}, "max_iter"),
+        ({"max_iter": True}, "max_iter"),
+        ({"lambda_init": 0.0}, "lambda_init"),
+        ({"threshold_lambda": 0.0}, "threshold_lambda"),
+        ({"alpha_2": -1e-6}, "alpha_2"),
+        ({"fit_intercept": "yes"}, "fit_intercept"),
+    ],
+)
+def test_invalid_parameters(params, name):
+    X, y = _data()
+    with pytest.raises(ValueError, match=f"'{name}' parameter"):
+        GroupARDRegression(**params).fit(X, y)
+
+
+def test_old_parameter_names_are_rejected():
+    # D3: renamed outright, so old calls fail loudly.
+    with pytest.raises(TypeError):
+        GroupARDRegression(alpha_threshold=1e4)
+
+
+# Fitted model --------------------------------------------------------------
+
+
+def test_return_std_matches_posterior_formula():
+    X, y = _data(n_features=10)
+    est = GroupARDRegression(prior="ARD").fit(X, y)
+    assert 0 < est.active_mask_.sum() < X.shape[1]
+    X_test = np.random.RandomState(6).randn(7, 10) * 3 + 1
+    mean, std = est.predict(X_test, return_std=True)
+    Xc = (X_test - est.X_offset_)[:, est.active_mask_]
+    expected = np.sqrt(1 / est.alpha_ + np.einsum("ij,jk,ik->i", Xc, est.sigma_, Xc))
+    assert np.all(np.isfinite(std))
+    assert_allclose(std, expected, rtol=1e-10)
+    assert_allclose(mean, est.predict(X_test))
+
+
+def test_return_std_when_everything_is_pruned():
+    X, _ = _data()
+    est = GroupARDRegression(prior="ARD").fit(X, np.full(len(X), 2.0))
+    assert not est.active_mask_.any()
+    mean, std = est.predict(X[:3], return_std=True)
+    assert_allclose(mean, 2.0)
+    assert_allclose(std, 1 / np.sqrt(est.alpha_))
+
+
+def test_scores():
+    X, y = _data()
+    est = GroupARDRegression(compute_score=True).fit(X, y)
+    assert est.scores_.shape == (est.n_iter_ + 1,)
+    assert np.all(np.isfinite(est.scores_))
+    assert GroupARDRegression().fit(X, y).scores_.shape == (0,)
+
+
+def test_verbose_reports_convergence(capsys):
+    X, y = _data()
+    GroupARDRegression(verbose=True).fit(X, y)
+    assert "Converged after" in capsys.readouterr().out
+
+
+def test_no_warning_when_converged():
+    X, y = _data()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConvergenceWarning)
+        GroupARDRegression().fit(X, y)
+
+
+# Integration with scikit-learn tools ---------------------------------------
+
+
+def test_pipeline_grid_search_and_default_scoring():
+    X, y = _data(n_samples=90)
+    pipe = make_pipeline(StandardScaler(), GroupARDRegression(groups=[0, 0, 1, 1, 2, 2]))
+    assert np.all(cross_val_score(pipe, X, y, cv=3) > 0.8)
+    search = GridSearchCV(pipe, {"groupardregression__threshold_lambda": [1e2, 1e4]}, cv=3)
+    search.fit(X, y)
+    assert search.best_score_ > 0.8
+
+
+def test_dataframe_feature_names():
+    pd = pytest.importorskip("pandas")
+    X, y = _data()
+    df = pd.DataFrame(X, columns=list("abcdef"))
+    est = GroupARDRegression().fit(df, y)
+    assert list(est.feature_names_in_) == list("abcdef")
+    ref = GroupARDRegression().fit(X, y)
+    assert_allclose(est.predict(df), ref.predict(X))

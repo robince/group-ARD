@@ -24,7 +24,8 @@ def test_attributes_and_shapes_with_list_groups():
     n_features = X.shape[1]
     assert est.coef_.shape == (n_features,)
     assert isinstance(est.intercept_, float)
-    assert est.sigma_.shape == (n_features, n_features)
+    n_active = est.active_mask_.sum()
+    assert est.sigma_.shape == (n_active, n_active)
     assert est.lambda_.shape == (n_features,)
     assert est.groups_.shape == (n_features,)
     assert est.active_mask_.shape == (n_features,)
@@ -38,8 +39,8 @@ def test_equivalence_ard_groupard_per_feature():
     X, y, _ = make_synthetic(n_samples=120, n_features=12, n_informative=4, rng=123)
     n_features = X.shape[1]
 
-    ard = GroupARDRegression(prior='ARD', tol=1e-6, max_iter=400, alpha_init=1.0)
-    g_ard = GroupARDRegression(prior='GroupARD', groups=np.arange(n_features), tol=1e-6, max_iter=400, alpha_init=1.0)
+    ard = GroupARDRegression(prior='ARD', tol=1e-6, max_iter=400, lambda_init=1.0)
+    g_ard = GroupARDRegression(prior='GroupARD', groups=np.arange(n_features), tol=1e-6, max_iter=400, lambda_init=1.0)
 
     ard.fit(X, y)
     g_ard.fit(X, y)
@@ -51,8 +52,8 @@ def test_equivalence_ridge_groupard_single_group():
     X, y, _ = make_synthetic(n_samples=150, n_features=10, n_informative=5, rng=321)
     n_features = X.shape[1]
 
-    ridge = GroupARDRegression(prior='Ridge', tol=1e-6, max_iter=400, alpha_init=1.0)
-    g_ridge = GroupARDRegression(prior='GroupARD', groups=np.zeros(n_features, dtype=int), tol=1e-6, max_iter=400, alpha_init=1.0)
+    ridge = GroupARDRegression(prior='Ridge', tol=1e-6, max_iter=400, lambda_init=1.0)
+    g_ridge = GroupARDRegression(prior='GroupARD', groups=np.zeros(n_features, dtype=int), tol=1e-6, max_iter=400, lambda_init=1.0)
 
     ridge.fit(X, y)
     g_ridge.fit(X, y)
