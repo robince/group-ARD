@@ -102,7 +102,7 @@ hyperpriors. The group size enters through the sum of the `γ_j`, so no separate
 group-size factor is needed. If the numerator of the `α` update is not positive,
 which can happen when `n` is the sum of small weights, the always-positive EM
 update is used for that step instead. With `prior="GroupARD"` or `"ARD"`, a group
-is pruned once `λ_g` exceeds `threshold_lambda`; `prior="Ridge"` never prunes. Iteration stops when the L1 change in the coefficients falls
+is pruned once `λ_g` reaches or exceeds `threshold_lambda`; `prior="Ridge"` never prunes. Iteration stops when the L1 change in the coefficients falls
 below `tol`, and the posterior is then recomputed under the final
 hyperparameters, so `coef_`, `sigma_`, `alpha_` and `lambda_` always agree with
 each other.
@@ -136,8 +136,10 @@ differences in implementation and output:
   there were fewer samples than features, and its sample weights counted rows
   rather than total weight.
 - **Accuracy.** With more features than samples, `ARDRegression`'s coefficients
-  can differ from the exact posterior mean in the sixth significant digit; ours
-  agree to about 1e-14 in the tested case.
+  can differ from the exact posterior mean in the sixth significant digit. In one
+  such case, checked against 40-digit arithmetic during development (not part of
+  the test suite), `ARDRegression` was 6e-6 from the exact posterior mean at its
+  own hyperparameters and this package 1.5e-14.
 - **Edge cases.** When every group is pruned, `alpha_` is set to its optimum for
   the empty model; `ARDRegression` keeps its last update.
 

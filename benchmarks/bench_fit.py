@@ -6,9 +6,14 @@ Not part of the test suite. The cases match IMPLEMENTATION_PLAN.md.
 To compare with another version of the package, extract its source and pass
 the directory that contains its ``groupard`` package, for example for 0.1.0::
 
+    mkdir -p /tmp/groupard-0.1.0
     git archive <0.1.0 commit> src/groupard | tar -x -C /tmp/groupard-0.1.0
-    uv run python benchmarks/bench_fit.py --reference-src /tmp/groupard-0.1.0/src
-    uv run python benchmarks/bench_fit.py --check --reference-src /tmp/groupard-0.1.0/src
+    uv run --with scikit-learn==1.7.2 python benchmarks/bench_fit.py \
+        --reference-src /tmp/groupard-0.1.0/src
+    uv run --with scikit-learn==1.7.2 python benchmarks/bench_fit.py --check \
+        --reference-src /tmp/groupard-0.1.0/src
+
+0.1.0 does not run on scikit-learn 1.8 or later, hence the pinned version.
 
 The second command checks that converged coefficients agree to within 1e-8.
 
@@ -55,12 +60,14 @@ def best_of(fn, repeats):
 
 
 def check_agreement(estimator_max_features=None, reference=None, tol=1e-8):
-    """Compare converged coefficients: estimator vs solver, and vs a reference version.
+    """Compare returned coefficients: estimator vs solver, and vs a reference version.
 
-    Returns True if every difference is below ``tol``.
+    Fits use tol=1e-10 and max_iter=3000. Returns True if at least one case was
+    compared, every difference is below ``tol``, and the current fits converged;
+    a reference fit that hits max_iter is reported but does not fail the check.
     """
-    ok = True
-    print(f"max |coef difference| at tol=1e-10 (pass if < {tol:g})")
+    ok, compared = True, 0
+    print(f"max |coef difference|, tol=1e-10, max_iter=3000 (pass if < {tol:g})")
     for n, p, size in CASES:
         if estimator_max_features is not None and p > estimator_max_features:
             continue
@@ -81,9 +88,14 @@ def check_agreement(estimator_max_features=None, reference=None, tol=1e-8):
         line = ", ".join(f"vs {k} {v:.1e}" for k, v in diffs.items())
         iters = f"iterations {est.n_iter_} (converged: {res.converged})"
         if reference is not None:
-            iters += f", reference {ref_iter}"
+            hit = " (hit max_iter)" if ref_iter >= 3000 else ""
+            iters += f", reference {ref_iter}{hit}"
         print(f"  n={n} p={p}: {line}; {iters}")
-        ok &= all(v < tol for v in diffs.values())
+        ok &= res.converged and all(v < tol for v in diffs.values())
+        compared += 1
+    if not compared:
+        print("no cases compared (check --estimator-max-features)")
+        ok = False
     print("PASS" if ok else "FAIL")
     return ok
 
