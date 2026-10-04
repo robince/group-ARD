@@ -121,6 +121,8 @@ everywhere. (This section was revised after the Phase 1 Codex review.)
   finding 7).
 - `μ = β D^{-1/2} M^{-1} Zᵀy` (via `cho_solve`)
 - `γ_j = 1 − d_j Σ_jj = 1 − colsum((L^{-1})²)_j`, exactly 0 for an all-zero column.
+  For columns with `β‖z_j‖² < 1e-4` this subtraction loses relative accuracy, so
+  they use the equivalent `γ_j = [M^{-1}(M − I)]_jj`, at O(k²) per such column.
 - `log|Σ| = −Σ log d − 2 Σ log L_ii`
 - `ZᵀZ` and `Zᵀy` come from `G = XᵀX` and `Xᵀy`, computed once. The active set only
   ever shrinks, so each later iteration just takes a subset with `np.ix_`.
@@ -141,8 +143,11 @@ everywhere. (This section was revised after the Phase 1 Codex review.)
 `t_r = β s_r²`, `M^{-1} = V diag(1/(1+t)) Vᵀ` plus the projector onto the null space
 of Z (zero when V is square). Then `μ = β D^{-1/2} V (s ⊙ (Uᵀy)/(1+t))`,
 `γ = (t/(1+t)) · (V∘V)`, `log|Σ| = −Σ log d − Σ log(1+t)`, and the residual is
-`(y − UUᵀy) + U((Uᵀy)/(1+t))`. The identity term is exact, so nothing is lost when
-`t` is huge. The Cholesky forms have relative error about `eps·t_max` in the
+`U((Uᵀy)/(1+t))`, plus `y − UUᵀy` only when U does not span the sample space. The
+identity term is exact, so nothing is lost when `t` is huge. For the returned
+covariance of a wide design (k > n), the null-space part comes from a full SVD, so
+`M^{-1} = V_full diag(1/(1+t), 1, …, 1) V_fullᵀ` is a sum of positive terms and
+stays positive semi-definite. The Cholesky forms have relative error about `eps·t_max` in the
 smallest posterior variances, so the SVD form is used when an upper bound on
 `t_max` (the trace of `βZᵀZ`, or, if that is too large, the largest absolute row
 sum of the formed matrix) exceeds `1e-6/eps` during iterations, or `1/sqrt(eps)`
@@ -199,8 +204,11 @@ posterior throughout.
 - Posterior identities on small problems, against `np.linalg.inv`:
   `coef = βΣXᵀy` and `Σ = (βXᵀX + D)^{-1}`. These must hold for every `max_iter` from
   1 to 5.
-- The primal and dual forms agree to 1e-10 on problems with n > p, n < p, duplicated
-  columns, and highly correlated columns.
+- The primal and dual forms agree to 1e-9 after one iteration (fixed
+  hyperparameters) on problems with n > p, n < p, duplicated columns, and highly
+  correlated columns. After 10 iterations they agree to 1e-10 on the
+  well-conditioned design and 1e-6 on the others, because the fixed-point
+  iteration amplifies round-off by roughly the condition number.
 - Stationarity: at tight convergence, a finite-difference gradient of the evidence
   with respect to each `log λ_g` is close to 0. This reproduces Codex's independent
   check.

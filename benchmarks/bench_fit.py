@@ -37,6 +37,24 @@ def best_of(fn, repeats):
     return min(times), result
 
 
+def check_agreement(estimator_max_features=DENSE_LIMIT):
+    """Compare GroupARDRegression and fit_group_ard coefficients at tight tol."""
+    print("max |coef difference| between GroupARDRegression and fit_group_ard, tol=1e-10")
+    for n, p, size in CASES:
+        if estimator_max_features is not None and p > estimator_max_features:
+            continue
+        X, y, groups = make_problem(n, p, size)
+        est = GroupARDRegression(groups=groups, tol=1e-10, max_iter=3000).fit(X, y)
+        res = fit_group_ard(
+            X - X.mean(axis=0), y - y.mean(), groups, tol=1e-10, max_iter=3000,
+            alpha_init=1.0 / (np.var(y) + np.finfo(np.float64).eps),
+        )
+        diff = np.abs(est.coef_ - res.coef).max()
+        same = np.array_equal(est.active_mask_, res.active)
+        print(f"  n={n} p={p}: {diff:.1e}, same active set: {same}, "
+              f"iterations {est.n_iter_} / {res.n_iter}")
+
+
 def main(max_iter=100, repeats=3, estimator_max_features=DENSE_LIMIT):
     print(f"max_iter={max_iter}, tol=0, best of {repeats} (- = skipped)")
     header = ["n", "p", "groups", "estimator", "auto", "primal", "dual", "active"]
@@ -73,6 +91,13 @@ if __name__ == "__main__":
         help="skip GroupARDRegression on larger cases (0.1.0 forms a p x p matrix); "
         "pass -1 for no limit",
     )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="instead of timing, check that the estimator and solver agree",
+    )
     args = parser.parse_args()
     limit = None if args.estimator_max_features < 0 else args.estimator_max_features
-    main(args.max_iter, args.repeats, limit)
+    if args.check:
+        check_agreement(limit)
+    else:
+        main(args.max_iter, args.repeats, limit)

@@ -81,6 +81,30 @@ def test_primal_and_dual_agree(shape, design):
 
 
 @pytest.mark.parametrize("shape", [(80, 30), (30, 80)])
+@pytest.mark.parametrize("design", ["independent", "duplicated", "correlated"])
+def test_primal_and_dual_agree_at_fixed_hyperparameters(shape, design):
+    # One iteration, so differences reflect factorisation accuracy rather than
+    # amplification by the fixed-point iteration.
+    n, p = shape
+    rng = np.random.RandomState(1)
+    X = rng.randn(n, p)
+    if design == "duplicated":
+        X[:, 1] = X[:, 0]
+    elif design == "correlated":
+        X[:, 1:4] = X[:, [0]] + 1e-3 * rng.randn(n, 3)
+    y = X[:, :5] @ rng.randn(5) + rng.randn(n)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    groups = _groups(p, 5)
+    kw = dict(max_iter=1, compute_score=True, prune=False)
+    a = fit_group_ard(X, y, groups, solver="primal", **kw)
+    b = fit_group_ard(X, y, groups, solver="dual", **kw)
+    assert_allclose(a.coef, b.coef, rtol=1e-9, atol=1e-12)
+    assert_allclose(a.group_lambda, b.group_lambda, rtol=1e-9)
+    assert_allclose(a.sigma, b.sigma, rtol=1e-9, atol=1e-13)
+    assert_allclose(a.scores, b.scores, rtol=1e-10)
+
+
+@pytest.mark.parametrize("shape", [(80, 30), (30, 80)])
 def test_svd_path_matches_cholesky_path(shape, monkeypatch):
     X, y = _centred_problem(*shape, seed=7)
     groups = _groups(shape[1], 3)
@@ -403,3 +427,55 @@ def test_one_group_per_feature_matches_ard_regression(shape, max_iter):
     assert_allclose(res.alpha, ard.alpha_, rtol=1e-6)
     assert_allclose(res.group_lambda, ard.lambda_, rtol=1e-6)
     assert_allclose(res.sigma, ard.sigma_, rtol=1e-6, atol=1e-12)
+
+
+def test_wide_svd_covariance_is_accurate_off_axis():
+    # The null-space part of the covariance must not be lost to cancellation,
+    # or x' sigma x can even become negative.
+    A = 2.0**30
+    X = np.array([[A, 0.0, 2.0], [0.0, A, 0.0]])
+    res = fit_group_ard(
+        X, np.array([A, A]), np.arange(3), alpha_init=1.0, alpha_1=1.0, alpha_2=1.0,
+        prune=False, max_iter=1,
+    )
+    c = A**2 / res.group_lambda[0] + 4 / res.group_lambda[2]
+    x = X[0]
+    assert_allclose(x @ res.sigma @ x, 1 / (res.alpha + 1 / c), rtol=1e-8)
+    assert np.linalg.eigvalsh(res.sigma).min() >= -1e-12 * np.abs(res.sigma).max()
+
+
+@pytest.mark.parametrize("solver", ["primal", "dual"])
+def test_tiny_scale_column_keeps_its_evidence(solver):
+    # alpha ||z||^2 ~ 2**-59 is below eps; gamma must not round to zero.
+    a = 2.0**-30
+    res = fit_group_ard(
+        np.array([[-a], [a]]), np.array([-1.0, 1.0]), np.array([0]), alpha_init=1.0,
+        lambda_1=0.0, lambda_2=0.0, prune=False, max_iter=1, solver=solver,
+    )
+    assert res.active[0]
+    assert_allclose(res.group_lambda[0], 0.5, rtol=1e-6)
+
+
+def test_svd_residual_has_no_round_off_floor():
+    A = 2.0**30
+    X = A * np.array([[1.0, 1.0], [1.0, -1.0]])
+    y = A * np.array([1.0, 2.0])
+    post = solver_module._posterior_svd(X, y, np.ones(2), 1.0, False)
+    assert_allclose(post.rss, y @ y / (1 + 2 * A**2) ** 2, rtol=1e-10)
+
+
+def test_callback_rss_matches_pruned_coefficients():
+    X = np.array([[-1.0], [1.0]])
+    y = np.array([-1.0, 1.0])
+    states = []
+    fit_group_ard(X, y, np.array([0]), threshold_lambda=0.1, callback=states.append)
+    assert not states[0].active.any()
+    resid = y - X @ states[0].coef
+    assert_allclose(states[0].rss, resid @ resid)
+
+
+def test_unsigned_group_codes():
+    X, y = _centred_problem(20, 4)
+    ref = fit_group_ard(X, y, np.array([0, 0, 1, 1]))
+    res = fit_group_ard(X, y, np.array([0, 0, 1, 1], dtype=np.uint64))
+    assert_allclose(res.coef, ref.coef)

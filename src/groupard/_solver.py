@@ -38,6 +38,11 @@ _EPS = np.finfo(np.float64).eps
 # matrix loses too much precision to cancellation; it is then computed directly.
 _RSS_CANCELLATION_RATIO = 1e-6
 
+# In the primal form gamma_j = 1 - [M^{-1}]_jj loses relative accuracy when
+# gamma_j is tiny; columns with alpha ||z_j||^2 below this use the
+# cancellation-free form gamma_j = [M^{-1} (M - I)]_jj instead.
+_GAMMA_CANCELLATION = 1e-4
+
 # Bounds on t, the largest eigenvalue of alpha Z'Z, above which the SVD-based
 # computation replaces Cholesky. The relative error of the smallest posterior variances from Cholesky
 # is about eps * t. During iterations the updates need only gamma (computed
@@ -149,15 +154,20 @@ def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=Non
     """Posterior from a Cholesky factor of the k x k matrix I + alpha Z'Z."""
     k = idx.size
     s = 1.0 / np.sqrt(d)
-    M = alpha * (s[:, None] * gram * s[None, :])
-    _check_bound(M, bound)
+    A = alpha * (s[:, None] * gram * s[None, :])
+    _check_bound(A, bound)
+    M = A.copy()
     M[np.diag_indices(k)] += 1.0
     L = cholesky(M, lower=True, check_finite=False)
     L_inv = solve_triangular(L, np.eye(k), lower=True, check_finite=False)
     xty = Xty[idx]
     mu = alpha * s * cho_solve((L, True), s * xty, check_finite=False)
-    # 1 - d_j Sigma_jj = 1 - [M^{-1}]_jj; exactly 0 for an all-zero column.
+    # gamma_j = 1 - d_j Sigma_jj = 1 - [M^{-1}]_jj = [M^{-1} A]_jj. The first form
+    # is cheap; the second avoids cancellation for columns carrying little signal.
     gamma = 1.0 - np.einsum("ij,ij->j", L_inv, L_inv)
+    weak = np.flatnonzero(np.diag(A) < _GAMMA_CANCELLATION)
+    if weak.size:
+        gamma[weak] = np.einsum("ij,ij->j", L_inv[:, weak], L_inv @ A[:, weak])
     logdet = -np.sum(np.log(d)) - 2.0 * np.sum(np.log(np.diag(L)))
     rss = yty - 2.0 * mu @ xty + mu @ gram @ mu
     if rss <= _RSS_CANCELLATION_RATIO * yty:
@@ -194,36 +204,37 @@ def _posterior_svd(Xa, y, d, alpha, need_sigma):
     """Posterior from the thin SVD Z = U S V', for badly conditioned problems."""
     n, k = Xa.shape
     s = 1.0 / np.sqrt(d)
-    try:
-        U, sv, Vt = svd(Xa * s, full_matrices=False, check_finite=False)
-    except LinAlgError:
-        U, sv, Vt = svd(
-            Xa * s, full_matrices=False, check_finite=False, lapack_driver="gesvd"
-        )
+    Z = Xa * s
+    U, sv, Vt = _svd(Z, full_matrices=False)
     t = alpha * sv**2
     f = 1.0 / (1.0 + t)  # eigenvalues of M^{-1} on the row space of Z
     Uty = U.T @ y
     mu = alpha * s * (Vt.T @ (sv * f * Uty))
-    V2 = Vt**2
-    gamma = (t * f) @ V2
-    # diag(M^{-1}) = sum_r V_jr^2 f_r + ||(I - V V') e_j||^2. The second term is
-    # zero when V is square; otherwise round-off below ~n eps is treated as zero.
-    diag_m = f @ V2
-    if sv.size < k:
-        null = 1.0 - V2.sum(axis=0)
-        null[null <= 4.0 * n * _EPS] = 0.0
-        diag_m = diag_m + null
+    gamma = (t * f) @ Vt**2
     logdet = -np.sum(np.log(d)) - np.sum(np.log1p(t))
-    resid = (y - U @ Uty) + U @ (f * Uty)
+    # y - X mu = (I - U U') y + U diag(f) U'y; the first term vanishes when U
+    # spans the sample space, and is then omitted to avoid round-off.
+    resid = U @ (f * Uty)
+    if U.shape[1] < n:
+        resid += y - U @ Uty
     sigma = None
     if need_sigma:
-        if sv.size == k:
-            m_inv = Vt.T @ (f[:, None] * Vt)
-        else:
-            m_inv = np.eye(k) - Vt.T @ ((t * f)[:, None] * Vt)
-            m_inv[np.diag_indices(k)] = diag_m
-        sigma = s[:, None] * m_inv * s[None, :]
+        if sv.size < k:
+            # M^{-1} = V_full diag(f, 1, ..., 1) V_full': a sum of positive
+            # terms, so the null-space part is accurate and sigma is PSD.
+            Vt = _svd(Z, full_matrices=True)[2]
+            f = np.concatenate([f, np.ones(k - sv.size)])
+        sigma = s[:, None] * (Vt.T @ (f[:, None] * Vt)) * s[None, :]
     return _Posterior(mu, gamma, float(logdet), float(resid @ resid), sigma)
+
+
+def _svd(Z, full_matrices):
+    try:
+        return svd(Z, full_matrices=full_matrices, check_finite=False)
+    except LinAlgError:
+        return svd(
+            Z, full_matrices=full_matrices, check_finite=False, lapack_driver="gesvd"
+        )
 
 
 def _posterior(X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=False):
@@ -352,8 +363,9 @@ def fit_group_ard(
     n_samples, n_features = X.shape
     if groups.shape != (n_features,) or not np.issubdtype(groups.dtype, np.integer):
         raise ValueError("groups must be an integer array of shape (n_features,).")
-    if n_features and groups.min() < 0:
+    if n_features and (groups.min() < 0 or groups.max() > np.iinfo(np.intp).max):
         raise ValueError("groups must be non-negative integer codes.")
+    groups = groups.astype(np.intp)
     if max_iter < 1:
         raise ValueError(f"max_iter must be at least 1; got {max_iter!r}.")
     if not tol >= 0:
@@ -434,6 +446,10 @@ def fit_group_ard(
         coef[~active] = 0.0
 
         if callback is not None:
+            rss = post.rss
+            if active.sum() < idx.size:
+                resid = y - X[:, active] @ coef[active]  # after pruning
+                rss = float(resid @ resid)
             callback(
                 IterationState(
                     iteration=n_iter,
@@ -441,7 +457,7 @@ def fit_group_ard(
                     group_lambda=_readonly_copy(group_lambda),
                     alpha=alpha,
                     active=_readonly_copy(active),
-                    rss=post.rss,
+                    rss=rss,
                 )
             )
 
