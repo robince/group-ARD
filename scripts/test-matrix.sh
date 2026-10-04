@@ -4,6 +4,7 @@
 set -uo pipefail
 
 MATRIX=(
+  "3.10 1.6.1 highest"
   "3.10 1.6.1 lowest-direct"
   "3.11 1.7.2 highest"
   "3.12 1.8.0 highest"
@@ -21,7 +22,7 @@ for entry in "${MATRIX[@]}"; do
   echo "=== Python $py, scikit-learn $sk ($res)"
   uv venv -q --python "$py" "$env" &&
     VIRTUAL_ENV="$env" uv pip install -q --resolution "$res" -e "$root" \
-      "scikit-learn==$sk" pytest pandas &&
+      "scikit-learn==$sk" "pytest>=8.4.2" "pandas>=2.3.3" &&
     (cd "$root" && MPLBACKEND=Agg PYTHONDONTWRITEBYTECODE=1 \
       "$env/bin/python" -m pytest -q -p no:cacheprovider "$@") || status=1
 done

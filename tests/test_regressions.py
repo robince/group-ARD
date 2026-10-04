@@ -12,7 +12,11 @@ from sklearn.base import is_regressor
 
 from groupard import GroupARDRegression
 
-xfail_unfixed = pytest.mark.xfail(strict=True, reason="defect not fixed yet")
+
+
+def unfixed(finding):
+    """Mark a test as pinning a defect that is not fixed yet."""
+    return pytest.mark.xfail(strict=True, reason=f"{finding} not fixed yet")
 
 
 def _data(n_samples=100, n_features=6, seed=0, noise=0.3):
@@ -24,17 +28,19 @@ def _data(n_samples=100, n_features=6, seed=0, noise=0.3):
     return X, y
 
 
-@xfail_unfixed
+@unfixed("R2/C2 final-iteration pruning crash")
 @pytest.mark.parametrize("max_iter", [2, 3])
 def test_pruning_on_final_iteration_does_not_crash(max_iter):
     # R2/C2: sigma_ was assembled from the pre-pruning covariance.
     rng = np.random.RandomState(0)
     X = rng.randn(30, 15)
     y = X[:, :3] @ rng.randn(3) + rng.randn(30)
-    GroupARDRegression(prior="ARD", max_iter=max_iter).fit(X, y)
+    est = GroupARDRegression(prior="ARD", max_iter=max_iter).fit(X, y)
+    n_zero = np.sum(est.coef_ == 0.0)
+    assert 0 < n_zero < X.shape[1]
 
 
-@xfail_unfixed
+@unfixed("R2/C2 stale posterior")
 @pytest.mark.parametrize("max_iter", [1, 2])
 def test_posterior_matches_reported_hyperparameters(max_iter):
     # R2/C2: coef_ and sigma_ must be the posterior under the returned alpha_, lambda_.
@@ -48,7 +54,7 @@ def test_posterior_matches_reported_hyperparameters(max_iter):
     assert_allclose(est.coef_, coef, rtol=1e-8, atol=1e-12)
 
 
-@xfail_unfixed
+@unfixed("R3/C4 weights in noise update")
 def test_sample_weight_two_equals_duplicated_rows():
     # R3/C4: sample weights are frequency weights.
     X, y = _data(seed=1)
@@ -61,7 +67,7 @@ def test_sample_weight_two_equals_duplicated_rows():
     assert_allclose(wtd.coef_, dup.coef_, rtol=1e-6, atol=1e-9)
 
 
-@xfail_unfixed
+@unfixed("C4 zero-weight rows")
 def test_zero_weight_rows_have_no_effect():
     # C4: rows with zero weight must not change the fit.
     X, y = _data(n_samples=20, seed=2)
@@ -76,7 +82,7 @@ def test_zero_weight_rows_have_no_effect():
     assert_allclose(est.coef_, ref.coef_, rtol=1e-6, atol=1e-9)
 
 
-@xfail_unfixed
+@unfixed("R4/C5 constant target")
 def test_constant_target():
     # R4/C5: 1 / var(y) was infinite for constant y.
     X, _ = _data()
@@ -85,7 +91,7 @@ def test_constant_target():
     assert_allclose(est.predict(X), 4.0)
 
 
-@xfail_unfixed
+@unfixed("R5 string group labels")
 def test_string_group_labels():
     # R5: labels were cast to int.
     X, y = _data()
@@ -93,7 +99,7 @@ def test_string_group_labels():
     assert_allclose(est.groups_, [0, 0, 1, 1, 2, 2])
 
 
-@xfail_unfixed
+@unfixed("R5 fractional group labels")
 def test_fractional_group_labels_are_not_merged():
     # R5/C: 0.5 was truncated to 0 and merged with group 0.
     X, y = _data()
@@ -101,7 +107,7 @@ def test_fractional_group_labels_are_not_merged():
     assert len(np.unique(est.groups_)) == 4
 
 
-@xfail_unfixed
+@unfixed("R7/C6 RegressorMixin")
 def test_is_a_regressor_with_score():
     # R7/C6: LinearModel does not provide RegressorMixin.
     X, y = _data()
@@ -110,14 +116,14 @@ def test_is_a_regressor_with_score():
     assert est.fit(X, y).score(X, y) > 0.9
 
 
-@xfail_unfixed
+@unfixed("R7/C6 n_features_in_")
 def test_sets_n_features_in():
     # R7/C6
     X, y = _data()
     assert GroupARDRegression(prior="ARD").fit(X, y).n_features_in_ == X.shape[1]
 
 
-@xfail_unfixed
+@unfixed("C7 pinvh truncation")
 def test_badly_scaled_feature_does_not_remove_others():
     # C7: pinvh's relative eigenvalue cutoff discarded well-scaled predictive
     # features when one column was on a much smaller scale. With flat hyperpriors
@@ -130,3 +136,44 @@ def test_badly_scaled_feature_does_not_remove_others():
     ref = GroupARDRegression(**kw).fit(X, y)
     est = GroupARDRegression(**kw).fit(X * scales, y)
     assert_allclose(est.coef_ * scales, ref.coef_, rtol=1e-6)
+
+
+@unfixed("R4/C5 single-sample input")
+def test_single_sample_raises_sklearn_error():
+    X, y = _data()
+    with pytest.raises(ValueError, match="1 sample"):
+        GroupARDRegression(prior="ARD").fit(X[:1], y[:1])
+
+
+@unfixed("C5 parameter validation")
+@pytest.mark.parametrize("params", [{"tol": -1.0}, {"alpha_1": -1.0}, {"lambda_2": -1.0}])
+def test_invalid_parameters_raise(params):
+    X, y = _data()
+    name = next(iter(params))
+    with pytest.raises(ValueError, match=f"'{name}' parameter"):
+        GroupARDRegression(prior="ARD", **params).fit(X, y)
+
+
+def test_max_iter_below_one_raises():
+    # Already validated in 0.1.0; kept so the rewrite does not lose it.
+    X, y = _data()
+    with pytest.raises(ValueError, match="max_iter"):
+        GroupARDRegression(prior="ARD", max_iter=0).fit(X, y)
+
+
+@unfixed("R5 two-dimensional groups")
+def test_two_dimensional_groups_raise():
+    X, y = _data()
+    with pytest.raises(ValueError, match="1-D"):
+        GroupARDRegression(groups=[[0, 0, 1, 1, 2, 2]]).fit(X, y)
+
+
+@unfixed("C6 feature names")
+def test_reordered_dataframe_columns_raise():
+    pd = pytest.importorskip("pandas")
+    X, y = _data()
+    columns = [f"x{i}" for i in range(X.shape[1])]
+    est = GroupARDRegression(prior="ARD").fit(pd.DataFrame(X, columns=columns), y)
+    assert list(est.feature_names_in_) == columns
+    with pytest.raises(ValueError, match="feature names"):
+        est.predict(pd.DataFrame(X, columns=columns[::-1]))

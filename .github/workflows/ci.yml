@@ -17,6 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { python: "3.10", sklearn: "1.6.1", resolution: "highest" }
           - { python: "3.10", sklearn: "1.6.1", resolution: "lowest-direct" }
           - { python: "3.11", sklearn: "1.7.2", resolution: "highest" }
           - { python: "3.12", sklearn: "1.8.0", resolution: "highest" }
@@ -28,7 +29,7 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python }}
           uv pip install --resolution ${{ matrix.resolution }} -e . \
-            "scikit-learn==${{ matrix.sklearn }}" pytest pandas
+            "scikit-learn==${{ matrix.sklearn }}" "pytest>=8.4.2" "pandas>=2.3.3"
       - name: Test
         env:
           MPLBACKEND: Agg
@@ -41,11 +42,15 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.x"
       - uses: astral-sh/setup-uv@v6
       - name: Install
         run: |
-          uv venv --python 3.13
-          uv pip install --prerelease allow -e . scikit-learn pytest pandas
+          uv venv --python "${{ steps.python.outputs.python-path }}"
+          uv pip install --prerelease allow -e . scikit-learn "pytest>=8.4.2" "pandas>=2.3.3"
       - name: Test
         env:
           MPLBACKEND: Agg
