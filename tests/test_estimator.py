@@ -49,6 +49,25 @@ def test_integer_weights_equal_repeated_rows(max_iter, fit_intercept):
     _assert_same_fit(wtd, rep)
 
 
+@pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
+def test_integer_weights_equal_repeated_rows_across_solver_forms():
+    # 8 weighted rows < 12 features < 20 repeated rows: the weighted fit uses the
+    # dual form and the repeated fit the primal form.
+    rng = np.random.RandomState(7)
+    X = rng.randn(8, 12)
+    y = X[:, :3] @ np.array([1.0, -1.0, 0.5]) + 0.1 * rng.randn(8)
+    sw = np.array([3, 1, 2, 3, 2, 3, 3, 3])
+    kw = dict(groups=np.arange(12) // 3, threshold_lambda=np.inf, max_iter=3,
+              compute_score=True)
+    wtd = GroupARDRegression(**kw).fit(X, y, sample_weight=sw)
+    rep = GroupARDRegression(**kw).fit(np.repeat(X, sw, axis=0), np.repeat(y, sw))
+    _assert_same_fit(wtd, rep, rtol=1e-7)
+    assert_allclose(wtd.scores_, rep.scores_, rtol=1e-9)
+    X_test = rng.randn(4, 12)
+    assert_allclose(wtd.predict(X_test, return_std=True)[1],
+                    rep.predict(X_test, return_std=True)[1], rtol=1e-7)
+
+
 def test_scalar_weight_is_broadcast():
     X, y = _data()
     a = GroupARDRegression(prior="ARD").fit(X, y, sample_weight=3.0)
@@ -63,6 +82,7 @@ def test_scalar_weight_is_broadcast():
         (-np.ones(80), "non-negative"),
         (np.r_[np.nan, np.ones(79)], "finite"),
         (np.zeros(80), "non-zero"),
+        (np.ones(80, dtype=complex) + 1j, "Complex"),
     ],
 )
 def test_invalid_sample_weight(sample_weight, match):
@@ -172,11 +192,38 @@ def test_unorderable_labels_use_first_appearance():
     assert_allclose(est.groups_, [0, 0, 1, 1, 2, 2])
 
 
-@pytest.mark.parametrize("groups", ["aabbcc", [[0, 0, 1, 1, 2, 2]], [[0], [0], [1], [1], [2], [2]]])
+@pytest.mark.parametrize(
+    "groups",
+    [
+        "aabbcc",
+        [[0, 0, 1, 1, 2, 2]],
+        [[0], [0], [1], [1], [2], [2]],
+        np.array([[0, 0, 1, 1, 2, 2]]),
+        "object array of lists",
+    ],
+)
 def test_malformed_groups_raise(groups):
+    if isinstance(groups, str) and groups == "object array of lists":
+        groups = np.empty(6, dtype=object)
+        for i, label in enumerate([0, 0, 1, 1, 2, 2]):
+            groups[i] = [label]
     X, y = _data()
     with pytest.raises(ValueError, match="groups must be"):
         GroupARDRegression(groups=groups).fit(X, y)
+
+
+def test_pandas_group_containers():
+    pd = pytest.importorskip("pandas")
+    X, y = _data()
+    with pytest.raises(ValueError, match="1-D"):
+        GroupARDRegression(groups=pd.DataFrame([[0, 0, 1, 1, 2, 2]])).fit(X, y)
+    series = GroupARDRegression(groups=pd.Series(list("aabbcc"))).fit(X, y)
+    assert_allclose(series.groups_, [0, 0, 1, 1, 2, 2])
+    # Tuples are valid hashable labels in an explicitly 1-D container.
+    index = pd.Index([("a", 1), ("a", 1), ("b", 2), ("b", 2), ("c", 3), ("c", 3)],
+                     tupleize_cols=False)
+    tupled = GroupARDRegression(groups=index).fit(X, y)
+    assert_allclose(tupled.groups_, [0, 0, 1, 1, 2, 2])
 
 
 @pytest.mark.parametrize("prior", ["ARD", "Ridge"])

@@ -327,16 +327,14 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
 
 def _group_labels(groups):
     """Return the group labels as a list of hashable scalars, rejecting 2-D input."""
-    if isinstance(groups, np.ndarray):
-        if groups.ndim != 1:
-            raise ValueError(f"groups must be 1-D; got an array of shape {groups.shape}.")
-        return groups.tolist()
     if isinstance(groups, (str, bytes)):
         raise ValueError("groups must be a sequence of labels, not a single string.")
-    labels = list(groups)
-    for label in labels:
-        if isinstance(label, (list, tuple, np.ndarray)) or not _is_hashable(label):
-            raise ValueError("groups must be 1-D, with one hashable label per feature.")
+    ndim = getattr(groups, "ndim", None)  # arrays, pandas Series/Index/DataFrame
+    if ndim is not None and ndim != 1:
+        raise ValueError(f"groups must be 1-D; got a {ndim}-D {type(groups).__name__}.")
+    labels = groups.tolist() if hasattr(groups, "tolist") else list(groups)
+    if not all(_is_hashable(label) for label in labels):
+        raise ValueError("groups must be 1-D, with one hashable label per feature.")
     return labels
 
 
@@ -366,7 +364,10 @@ def _check_sample_weight(sample_weight, n_samples):
     """Validate frequency weights; return None or a float64 array."""
     if sample_weight is None:
         return None
-    sw = np.asarray(sample_weight, dtype=np.float64)
+    sw = np.asarray(sample_weight)
+    if np.iscomplexobj(sw):
+        raise ValueError("Complex data not supported in sample_weight.")
+    sw = sw.astype(np.float64, copy=False)
     if sw.ndim == 0:
         sw = np.full(n_samples, float(sw))
     if sw.ndim != 1 or sw.shape[0] != n_samples:
