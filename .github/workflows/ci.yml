@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly run against scikit-learn pre-releases.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: py${{ matrix.python }} / sklearn ${{ matrix.sklearn }}${{ matrix.resolution == 'lowest-direct' && ' (lowest deps)' || '' }}
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.10", sklearn: "1.6.1", resolution: "lowest-direct" }
+          - { python: "3.11", sklearn: "1.7.2", resolution: "highest" }
+          - { python: "3.12", sklearn: "1.8.0", resolution: "highest" }
+          - { python: "3.13", sklearn: "1.9.1", resolution: "highest" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: |
+          uv venv --python ${{ matrix.python }}
+          uv pip install --resolution ${{ matrix.resolution }} -e . \
+            "scikit-learn==${{ matrix.sklearn }}" pytest pandas
+      - name: Test
+        env:
+          MPLBACKEND: Agg
+        run: uv run --no-sync pytest -q
+
+  prerelease:
+    name: sklearn pre-release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: |
+          uv venv --python 3.13
+          uv pip install --prerelease allow -e . scikit-learn pytest pandas
+      - name: Test
+        env:
+          MPLBACKEND: Agg
+        run: uv run --no-sync pytest -q

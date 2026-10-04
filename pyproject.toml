@@ -11,6 +11,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ipykernel>=6.30.1",
+    "pandas>=2.3.3",
     "pytest>=8.4.2",
 ]
 
@@ -20,3 +21,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/groupard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
