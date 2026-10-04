@@ -22,7 +22,7 @@ for entry in "${MATRIX[@]}"; do
   echo "=== Python $py, scikit-learn $sk ($res)"
   uv venv -q --python "$py" "$env" &&
     VIRTUAL_ENV="$env" uv pip install -q --resolution "$res" -e "$root" -r "$root/pyproject.toml" \
-      "scikit-learn==$sk" "pytest>=8.4.2" "pandas>=2.3.3" &&
+      "scikit-learn==$sk" "pytest>=8.4.2" "pandas>=2.3.3" "matplotlib>=3.8" &&
     (cd "$root" && MPLBACKEND=Agg PYTHONDONTWRITEBYTECODE=1 \
       "$env/bin/python" -m pytest -q -p no:cacheprovider "$@") || status=1
 done
