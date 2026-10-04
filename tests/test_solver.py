@@ -329,9 +329,9 @@ def test_extreme_scale_posterior_variances_are_accurate():
     )
     lam = res.group_lambda
     exact = np.array([1 / (lam[0] + res.alpha * A**2), 1 / (lam[1] + res.alpha * A**2), 1 / lam[2]])
-    assert_allclose(np.diag(res.sigma), exact, rtol=1e-10)
+    assert_allclose(np.diag(res.sigma), exact, rtol=1e-10, atol=0.0)
     x = np.array([A, 0.0, 0.0])
-    assert_allclose(x @ res.sigma @ x, A**2 * exact[0], rtol=1e-10)
+    assert_allclose(x @ res.sigma @ x, A**2 * exact[0], rtol=1e-10, atol=0.0)
 
 
 @pytest.mark.parametrize("n_eff", [0.1, 1.0])
@@ -440,7 +440,7 @@ def test_wide_svd_covariance_is_accurate_off_axis():
     )
     c = A**2 / res.group_lambda[0] + 4 / res.group_lambda[2]
     x = X[0]
-    assert_allclose(x @ res.sigma @ x, 1 / (res.alpha + 1 / c), rtol=1e-8)
+    assert_allclose(x @ res.sigma @ x, 1 / (res.alpha + 1 / c), rtol=1e-8, atol=0.0)
     assert np.linalg.eigvalsh(res.sigma).min() >= -1e-12 * np.abs(res.sigma).max()
 
 
@@ -461,7 +461,7 @@ def test_svd_residual_has_no_round_off_floor():
     X = A * np.array([[1.0, 1.0], [1.0, -1.0]])
     y = A * np.array([1.0, 2.0])
     post = solver_module._posterior_svd(X, y, np.ones(2), 1.0, False)
-    assert_allclose(post.rss, y @ y / (1 + 2 * A**2) ** 2, rtol=1e-10)
+    assert_allclose(post.rss, y @ y / (1 + 2 * A**2) ** 2, rtol=1e-10, atol=0.0)
 
 
 def test_callback_rss_matches_pruned_coefficients():
@@ -479,3 +479,58 @@ def test_unsigned_group_codes():
     ref = fit_group_ard(X, y, np.array([0, 0, 1, 1]))
     res = fit_group_ard(X, y, np.array([0, 0, 1, 1], dtype=np.uint64))
     assert_allclose(res.coef, ref.coef)
+
+
+@pytest.mark.parametrize("shape", [(80, 30), (30, 80)])
+def test_sigma_factor_reproduces_sigma(shape):
+    X, y = _centred_problem(*shape, seed=14)
+    res = fit_group_ard(X, y, _groups(shape[1], 3))
+    F = res.sigma_factor
+    assert F.shape[1] == res.active.sum()
+    assert_allclose(F.T @ F, res.sigma, rtol=1e-12, atol=1e-15)
+
+
+def test_sigma_factor_resolves_variances_a_dense_matrix_cannot():
+    # Sigma = 0.5 [[1 + f, f - 1], [f - 1, 1 + f]] with f ~ 2**-61: the dense
+    # entries lose f, but the quadratic form along [1, 1] depends only on f.
+    A = 2.0**30
+    X = np.array([[A, A]])
+    res = fit_group_ard(
+        X, np.array([A]), np.zeros(2, dtype=int), alpha_init=1.0, lambda_init=1.0,
+        alpha_1=1.0, alpha_2=1.0, prune=False, max_iter=1,
+    )
+    lam, alpha = res.group_lambda[0], res.alpha
+    x = X[0]
+    expected = 2 * A**2 / (lam + 2 * alpha * A**2)
+    assert_allclose(np.sum((res.sigma_factor @ x) ** 2), expected, rtol=1e-8, atol=0.0)
+
+
+@pytest.mark.parametrize("shape", [(40, 12), (12, 40)])
+@pytest.mark.parametrize("design", ["independent", "duplicated", "correlated"])
+def test_posterior_forms_agree_for_identical_hyperparameters(shape, design):
+    n, p = shape
+    rng = np.random.RandomState(15)
+    X = rng.randn(n, p)
+    if design == "duplicated":
+        X[:, 1] = X[:, 0]
+    elif design == "correlated":
+        X[:, 1:4] = X[:, [0]] + 1e-3 * rng.randn(n, 3)
+    y = X[:, :3] @ rng.randn(3) + rng.randn(n)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    idx = np.arange(p)
+    d = np.exp(rng.randn(p))
+    alpha = 2.0
+    gram = X.T @ X
+    primal = solver_module._posterior_primal(X, y, idx, d, alpha, X.T @ y, y @ y, gram, True)
+    dual = solver_module._posterior_dual(X, y, d, alpha)
+    svd = solver_module._posterior_svd(X, y, d, alpha, True)
+    sigma = np.linalg.inv(alpha * gram + np.diag(d))
+    for post in (primal, dual, svd):
+        assert_allclose(post.mu, alpha * sigma @ X.T @ y, rtol=1e-9, atol=1e-12)
+        assert_allclose(post.gamma, 1 - d * np.diag(sigma), rtol=1e-9, atol=1e-12)
+        resid = y - X @ post.mu
+        assert_allclose(post.rss, resid @ resid, rtol=1e-9)
+        assert_allclose(post.logdet_sigma, np.linalg.slogdet(sigma)[1], rtol=1e-10)
+    for post in (primal, svd):
+        F = post.sigma_factor
+        assert_allclose(F.T @ F, sigma, rtol=1e-9, atol=1e-13)

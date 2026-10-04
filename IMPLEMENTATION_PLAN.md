@@ -34,7 +34,7 @@ one of these affects only the phases named in its row.
 | D5 | Shape of `sigma_` | **Active features only**, of shape `(n_active, n_active)`, as `ARDRegression` does. `active_mask_` maps it back to features. | A full `p × p` matrix uses about 800 MB at 10,000 features, even after heavy pruning. | 1, 2 |
 | D6 | `convergence_history_` | **Remove it.** Add `scores_` (when `compute_score=True`), and give the solver function a `callback` hook for diagnostics. | The current history mixes values from different iterations, leaves out the final one, and keeps a full copy of the coefficients every iteration. | 1, 2, 4 |
 | D7 | The `prior` parameter | **Keep it** (`'Ridge'`, `'ARD'` or `'GroupARD'`). Raise an error when `groups` is given with `'Ridge'` or `'ARD'`. | It is used in existing code. Today a `groups` argument is silently ignored in those modes. | 2 |
-| D8 | Predictive standard deviation | **Match `BayesianRidge`:** `sqrt(1/alpha_ + (x − X_offset_)ᵀ Σ (x − X_offset_))`. | This allows a parity test. It leaves out the intercept's own uncertainty, `1/(β·N)`, which is small, and the docs will say so. | 2 |
+| D8 | Predictive standard deviation | **Match `BayesianRidge`:** `sqrt(1/alpha_ + (x − X_offset_)ᵀ Σ (x − X_offset_))`, with the quadratic form computed from the covariance factor. | This allows a parity test. It leaves out the intercept's own uncertainty, `1/(β·N)`, which is small, and the docs will say so. | 2 |
 
 ## Target architecture
 
@@ -85,6 +85,7 @@ class GroupARDResult:
     alpha: float              # noise precision
     active: np.ndarray        # (p,) bool
     sigma: np.ndarray         # (k, k) posterior covariance of the active features
+    sigma_factor: np.ndarray  # (m, k) with sigma = sigma_factor.T @ sigma_factor
     n_iter: int
     converged: bool
     scores: np.ndarray | None # log evidence at each iteration, if requested
@@ -98,8 +99,8 @@ def fit_group_ard(
 ```
 
 - The caller passes `X` and `y` already centred and weighted. `groups` holds integer
-  codes from 0 to G−1. `n_eff` is the sum of the weights (the number of rows when
-  there are no weights).
+  codes from 0 to G−1. `n_eff` is the sum of the weights. It defaults to the number
+  of rows, which is right only for unweighted data; the docstring says so.
 - Ridge mode is a single group with `prune=False`. ARD mode is one group per feature.
   One code path covers all three priors.
 - `solver` takes `"auto"`, `"primal"` or `"dual"`. The tests use it to force each form;
@@ -147,7 +148,14 @@ of Z (zero when V is square). Then `μ = β D^{-1/2} V (s ⊙ (Uᵀy)/(1+t))`,
 identity term is exact, so nothing is lost when `t` is huge. For the returned
 covariance of a wide design (k > n), the null-space part comes from a full SVD, so
 `M^{-1} = V_full diag(1/(1+t), 1, …, 1) V_fullᵀ` is a sum of positive terms and
-stays positive semi-definite. The Cholesky forms have relative error about `eps·t_max` in the
+stays positive semi-definite. The final posterior of a wide design always uses
+this form, so the dual Cholesky form is used only during iterations.
+
+**Covariance factor.** The result also carries `F` with `Σ = FᵀF` (`F = L^{-1}D^{-1/2}`
+from the primal form, or `diag(√f) V_fullᵀ D^{-1/2}` from the SVD form). Quadratic
+forms `xᵀΣx = ‖Fx‖²` are sums of positive terms, so they stay accurate even when
+the variances span more than about 1e16 in directions that mix features, which a
+dense `Σ` cannot represent. The Cholesky forms have relative error about `eps·t_max` in the
 smallest posterior variances, so the SVD form is used when an upper bound on
 `t_max` (the trace of `βZᵀZ`, or, if that is too large, the largest absolute row
 sum of the formed matrix) exceeds `1e-6/eps` during iterations, or `1/sqrt(eps)`

@@ -69,6 +69,11 @@ class GroupARDResult:
         Features that were not pruned.
     sigma : ndarray of shape (n_active, n_active)
         Posterior covariance of the active weights.
+    sigma_factor : ndarray of shape (m, n_active)
+        A factor with ``sigma = sigma_factor.T @ sigma_factor``. Use it for
+        quadratic forms ``x' sigma x = ||sigma_factor @ x||^2``: a dense
+        ``sigma`` cannot hold variances spanning more than about 1e16 in
+        directions that mix features, but the factor can.
     n_iter : int
         Number of iterations run.
     converged : bool
@@ -85,6 +90,7 @@ class GroupARDResult:
     alpha: float
     active: np.ndarray
     sigma: np.ndarray
+    sigma_factor: np.ndarray
     n_iter: int
     converged: bool
     scores: np.ndarray | None
@@ -128,7 +134,7 @@ class _Posterior:
     gamma: np.ndarray  # 1 - d_j * Sigma_jj, the effective degrees of freedom
     logdet_sigma: float
     rss: float
-    sigma: np.ndarray | None = None
+    sigma_factor: np.ndarray | None = None  # F with Sigma = F'F
 
 
 class _GramCache:
@@ -173,14 +179,16 @@ def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=Non
     if rss <= _RSS_CANCELLATION_RATIO * yty:
         resid = y - X[:, idx] @ mu
         rss = resid @ resid
-    sigma = None
-    if need_sigma:
-        sigma = s[:, None] * (L_inv.T @ L_inv) * s[None, :]
-    return _Posterior(mu, gamma, float(logdet), float(rss), sigma)
+    factor = L_inv * s[None, :] if need_sigma else None  # Sigma = F'F
+    return _Posterior(mu, gamma, float(logdet), float(rss), factor)
 
 
-def _posterior_dual(Xa, y, d, alpha, need_sigma, bound=None):
-    """Posterior from a Cholesky factor of the n x n matrix I + alpha Z Z'."""
+def _posterior_dual(Xa, y, d, alpha, bound=None):
+    """Posterior from a Cholesky factor of the n x n matrix I + alpha Z Z'.
+
+    Used during iterations only; the final posterior of a wide design, which
+    needs the covariance, comes from :func:`_posterior_svd`.
+    """
     n = Xa.shape[0]
     s = 1.0 / np.sqrt(d)
     Z = Xa * s
@@ -194,10 +202,7 @@ def _posterior_dual(Xa, y, d, alpha, need_sigma, bound=None):
     # By Woodbury, 1 - d_j Sigma_jj = alpha ||R^{-1} z_j||^2, with no cancellation.
     gamma = alpha * np.einsum("ij,ij->j", W, W)
     logdet = -np.sum(np.log(d)) - 2.0 * np.sum(np.log(np.diag(R)))
-    sigma = None
-    if need_sigma:
-        sigma = s[:, None] * (np.eye(d.size) - alpha * (W.T @ W)) * s[None, :]
-    return _Posterior(mu, gamma, float(logdet), float(resid @ resid), sigma)
+    return _Posterior(mu, gamma, float(logdet), float(resid @ resid))
 
 
 def _posterior_svd(Xa, y, d, alpha, need_sigma):
@@ -217,15 +222,15 @@ def _posterior_svd(Xa, y, d, alpha, need_sigma):
     resid = U @ (f * Uty)
     if U.shape[1] < n:
         resid += y - U @ Uty
-    sigma = None
+    factor = None
     if need_sigma:
         if sv.size < k:
             # M^{-1} = V_full diag(f, 1, ..., 1) V_full': a sum of positive
-            # terms, so the null-space part is accurate and sigma is PSD.
+            # terms, so the null-space part is accurate and Sigma is PSD.
             Vt = _svd(Z, full_matrices=True)[2]
             f = np.concatenate([f, np.ones(k - sv.size)])
-        sigma = s[:, None] * (Vt.T @ (f[:, None] * Vt)) * s[None, :]
-    return _Posterior(mu, gamma, float(logdet), float(resid @ resid), sigma)
+        factor = (np.sqrt(f)[:, None] * Vt) * s[None, :]  # Sigma = F'F
+    return _Posterior(mu, gamma, float(logdet), float(resid @ resid), factor)
 
 
 def _svd(Z, full_matrices):
@@ -249,9 +254,11 @@ def _posterior(X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=
         if use_primal:
             gram = cache.get(X, idx)
             return _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound)
-        return _posterior_dual(X[:, idx], y, d, alpha, need_sigma, bound)
+        if not need_sigma:
+            return _posterior_dual(X[:, idx], y, d, alpha, bound)
     except LinAlgError:
-        return _posterior_svd(X[:, idx], y, d, alpha, need_sigma)
+        pass
+    return _posterior_svd(X[:, idx], y, d, alpha, need_sigma)
 
 
 def _log_evidence(post, d, group_lambda_active, alpha, n_eff, hyper):
@@ -313,8 +320,9 @@ def fit_group_ard(
     groups : ndarray of shape (n_features,)
         Integer group codes ``0 .. n_groups - 1``.
     n_eff : float, default=None
-        Effective number of observations: the sum of the sample weights.
-        Defaults to ``n_samples``.
+        Effective number of observations. Defaults to ``n_samples``, which is
+        right only for unweighted data: with frequency weights, pass the sum of
+        the weights, or the noise precision will be wrong.
     prune : bool, default=True
         Whether to drop groups whose precision reaches ``threshold_lambda``.
         Groups whose precision becomes infinite (no evidence for any signal) are
@@ -479,7 +487,8 @@ def fit_group_ard(
             X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=True
         )
         coef[idx] = post.mu
-        sigma = post.sigma
+        sigma_factor = post.sigma_factor
+        sigma = sigma_factor.T @ sigma_factor
     else:
         # With no features left, the noise precision has a closed-form optimum.
         alpha = (n_eff + 2.0 * alpha_1) / (yty + 2.0 * alpha_2)
@@ -490,6 +499,7 @@ def fit_group_ard(
         d = np.zeros(0)
         post = _Posterior(np.zeros(0), np.zeros(0), 0.0, yty, None)
         sigma = np.zeros((0, 0))
+        sigma_factor = np.zeros((0, 0))
     if scores is not None:
         scores.append(score_of(post, idx, d))
 
@@ -499,6 +509,7 @@ def fit_group_ard(
         alpha=float(alpha),
         active=active,
         sigma=sigma,
+        sigma_factor=sigma_factor,
         n_iter=n_iter,
         converged=converged,
         scores=None if scores is None else np.asarray(scores),
