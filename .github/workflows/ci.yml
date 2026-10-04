@@ -37,6 +37,32 @@ jobs:
           MPLBACKEND: Agg
         run: uv run --no-sync pytest -q
 
+  package:
+    name: build and install the wheel
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Build
+        run: uv build
+      - name: Install the wheel and import it outside the checkout
+        run: |
+          uv venv --python 3.12 /tmp/wheel-env
+          VIRTUAL_ENV=/tmp/wheel-env uv pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-env/bin/python -c "
+          from importlib.metadata import version
+          import groupard
+          from groupard import GroupARDRegression, GroupARDResult, IterationState, fit_group_ard
+          assert version('group-ard') == '0.2.0', version('group-ard')
+          assert 'site-packages' in groupard.__file__, groupard.__file__
+          import numpy as np
+          X = np.random.RandomState(0).randn(20, 4)
+          GroupARDRegression().fit(X, X[:, 0])
+          print('ok', groupard.__file__)
+          "
+
   prerelease:
     name: sklearn pre-release
     runs-on: ubuntu-latest

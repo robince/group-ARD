@@ -16,6 +16,16 @@ from groupard import GroupARDRegression
 
 SKLEARN_VERSION = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
 
+
+
+def ridge_covariance(X, alpha, lam):
+    """(alpha X'X + lam I)^{-1} from a full SVD of X, accurate for n < p."""
+    _, sv, Vt = np.linalg.svd(X, full_matrices=True)
+    eig = np.zeros(X.shape[1])
+    eig[: sv.size] = sv**2
+    return (Vt.T / (alpha * eig + lam)) @ Vt
+
+
 pytestmark = pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
 
 
@@ -45,17 +55,13 @@ def test_ridge_prior_matches_bayesian_ridge(max_iter, fit_intercept, weighted, s
     assert_allclose(est.intercept_, ref.intercept_, rtol=1e-8, atol=1e-10)
     assert_allclose(est.alpha_, ref.alpha_, rtol=1e-8)
     assert_allclose(est.lambda_, ref.lambda_, rtol=1e-8)
-    ref_sigma, sigma_atol = ref.sigma_, 1e-13
+    ref_sigma = ref.sigma_
     if SKLEARN_VERSION < (1, 7) and shape[0] < shape[1]:
         # BayesianRidge's sigma_ was wrong for n < p before 1.7; use the posterior
-        # covariance under its fitted hyperparameters instead. The matrix being
-        # inverted is badly conditioned here, so the tolerance is relative to
-        # the largest entry.
+        # covariance under its fitted hyperparameters instead.
         assert sw is None
-        Xc = X - ref.X_offset_
-        ref_sigma = np.linalg.inv(ref.alpha_ * Xc.T @ Xc + ref.lambda_ * np.eye(shape[1]))
-        sigma_atol = 1e-8 * np.abs(ref_sigma).max()
-    assert_allclose(est.sigma_, ref_sigma, rtol=1e-8, atol=sigma_atol)
+        ref_sigma = ridge_covariance(X - ref.X_offset_, ref.alpha_, ref.lambda_)
+    assert_allclose(est.sigma_, ref_sigma, rtol=1e-8, atol=1e-13)
     # BayesianRidge's final score pairs the previous coef_ with the new residual.
     assert_allclose(est.scores_[:-1], ref.scores_[:-1], rtol=1e-8)
     X_test = X[:5] + 1.0

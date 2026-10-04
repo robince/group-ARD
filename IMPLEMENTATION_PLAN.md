@@ -316,7 +316,8 @@ classes without further code.
 ## Phase 3: Packaging and the CI matrix (size S)
 
 - In `pyproject.toml`, set `scikit-learn>=1.6`, and add `scipy>=1.8` and
-  `numpy>=1.22` as **direct** dependencies, because the solver now imports SciPy
+  `numpy>=1.22.4` (the lowest NumPy the minimum-versions job can resolve, because
+  the pandas test dependency needs it) as **direct** dependencies, because the solver now imports SciPy
   itself. Keep `requires-python >=3.10`; the resolver already knows sklearn 1.8 and
   later need Python 3.11 or newer. Set no upper bounds. Set the version to 0.2.0.
 - The CI jobs, each running

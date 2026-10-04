@@ -407,13 +407,15 @@ def test_single_group_without_pruning_matches_bayesian_ridge(shape, max_iter):
     assert_allclose(res.coef, br.coef_, rtol=1e-9, atol=1e-12)
     assert_allclose(res.alpha, br.alpha_, rtol=1e-9)
     assert_allclose(res.group_lambda[0], br.lambda_, rtol=1e-9)
-    br_sigma, sigma_atol = br.sigma_, 1e-14
+    br_sigma = br.sigma_
     if SKLEARN_VERSION < (1, 7) and shape[0] < shape[1]:
-        # BayesianRidge's sigma_ was wrong for n < p before 1.7; invert directly
-        # (badly conditioned, so the tolerance is relative to the largest entry).
-        br_sigma = np.linalg.inv(br.alpha_ * X.T @ X + br.lambda_ * np.eye(shape[1]))
-        sigma_atol = 1e-8 * np.abs(br_sigma).max()
-    assert_allclose(res.sigma, br_sigma, rtol=1e-9, atol=sigma_atol)
+        # BayesianRidge's sigma_ was wrong for n < p before 1.7; use the posterior
+        # covariance from a full SVD of X under its fitted hyperparameters.
+        _, sv, Vt = np.linalg.svd(X, full_matrices=True)
+        eig = np.zeros(shape[1])
+        eig[: sv.size] = sv**2
+        br_sigma = (Vt.T / (br.alpha_ * eig + br.lambda_)) @ Vt
+    assert_allclose(res.sigma, br_sigma, rtol=1e-9, atol=1e-14)
     # BayesianRidge's last score pairs the previous iteration's coef_ with the
     # final residual, so only the per-iteration scores are compared.
     assert_allclose(res.scores[:-1], br.scores_[:-1], rtol=1e-9)
