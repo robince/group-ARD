@@ -62,7 +62,9 @@ class GroupARDResult:
         Posterior mean of the weights. Pruned features are exactly zero.
     group_lambda : ndarray of shape (n_groups,)
         Estimated weight precision of each group. Pruned groups keep the value
-        that caused them to be pruned, which may be ``inf``.
+        that caused them to be pruned, which may be ``inf``. A group whose
+        columns are all zero has no finite estimate when ``lambda_1 = 0``; it is
+        reported as 0 (unbounded prior variance) and removed.
     alpha : float
         Estimated noise precision.
     active : ndarray of shape (n_features,), dtype=bool
@@ -362,6 +364,14 @@ def fit_group_ard(
     smaller than the number of well-determined parameters (for example, weights
     that sum to one); the EM update ``(n_eff + 2 alpha_1) / (rss + sum(gamma) /
     alpha + 2 alpha_2)``, which is always positive, is then used for that step.
+
+    Groups are removed when their precision is infinite (the data put their
+    coefficients at zero) or, with ``prune=True``, reaches ``threshold_lambda``.
+    A group whose columns are all zero carries no information; with
+    ``lambda_1 > 0`` its precision settles at the hyperprior's mode
+    ``lambda_1 / lambda_2`` and it stays active, but with ``lambda_1 = 0`` the
+    objective has no finite optimum, so it is reported with precision 0 and
+    removed whatever ``prune`` is.
     """
     X = np.asarray(X, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
@@ -393,9 +403,20 @@ def fit_group_ard(
     n_groups = int(groups.max()) + 1 if n_features else 0
     hyper = (alpha_1, alpha_2, lambda_1, lambda_2)
 
-    Xty = X.T @ y
-    yty = float(y @ y)
-    col_sq = np.einsum("ij,ij->j", X, X)
+    if not (np.all(np.isfinite(X)) and np.all(np.isfinite(y))):
+        raise ValueError("X and y must be finite.")
+    with np.errstate(over="ignore", invalid="ignore"):
+        Xty = X.T @ y
+        yty = float(y @ y)
+        col_sq = np.einsum("ij,ij->j", X, X)
+    if not (np.isfinite(yty) and np.all(np.isfinite(col_sq)) and np.all(np.isfinite(Xty))):
+        raise ValueError(
+            "X or y is too large in magnitude: squared values overflow float64. "
+            "Rescale the data, for example by standardising X."
+        )
+    # Identically zero columns (after any centring and weighting) carry no
+    # information; their gamma and posterior mean are exactly zero.
+    no_info = col_sq == 0
     alpha = float(1.0 / (yty / n_eff + _EPS) if alpha_init is None else alpha_init)
     _check_positive("alpha_init", alpha)
     group_lambda = np.full(n_groups, float(lambda_init))
@@ -415,6 +436,7 @@ def fit_group_ard(
         idx = np.flatnonzero(active)
         d = group_lambda[groups[idx]]
         post = _posterior(X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver)
+        post.mu[no_info[idx]] = 0.0  # remove round-off from the SVD form
         coef = np.zeros(n_features)
         coef[idx] = post.mu
         if scores is not None:
@@ -422,15 +444,22 @@ def fit_group_ard(
 
         # gamma lies in [0, 1]; clip round-off below zero.
         gamma = np.maximum(post.gamma, 0.0)
+        gamma[no_info[idx]] = 0.0
         g_idx = groups[idx]
         present = np.bincount(g_idx, minlength=n_groups) > 0
         numer = np.bincount(g_idx, weights=gamma, minlength=n_groups) + 2.0 * lambda_1
         denom = np.bincount(g_idx, weights=post.mu**2, minlength=n_groups) + 2.0 * lambda_2
-        # A group with no evidence for any variance (numer == 0), or with zero
-        # coefficients under a flat rate prior (denom == 0), has infinite precision.
-        new_lambda = np.full(n_groups, np.inf)
-        finite = (numer > 0) & (denom > 0)
-        new_lambda[finite] = numer[finite] / denom[finite]
+        # numer == 0 happens only with lambda_1 == 0 for a group whose columns
+        # are all zero. The objective is then flat (lambda_2 == 0) or increases
+        # as lambda_g -> 0, so there is no finite optimum: report the boundary,
+        # lambda_g = 0 (unbounded prior variance), and remove the group; its
+        # coefficients are zero. If instead numer > 0 but denom == 0 (the data put
+        # the coefficients at exactly zero under a flat rate prior), lambda_g = inf.
+        new_lambda = np.zeros(n_groups)
+        informative = numer > 0
+        new_lambda[informative & (denom == 0)] = np.inf
+        ratio = informative & (denom > 0)
+        new_lambda[ratio] = numer[ratio] / denom[ratio]
         group_lambda[present] = new_lambda[present]
 
         alpha_numer = n_eff - gamma.sum() + 2.0 * alpha_1

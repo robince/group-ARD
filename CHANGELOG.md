@@ -38,6 +38,9 @@ later. See `IMPLEMENTATION_PLAN.md` for the design and `REVIEW.md` and
 - Group labels of any hashable type are accepted and never merged; fractional
   labels are no longer truncated.
 - `model.py`'s Group ARD option never updated the group precisions.
+- Inputs whose squares overflow float64 raise a clear error asking for
+  rescaling, and groups of constant columns with `lambda_1=0` are removed with
+  a warning instead of producing NaN or infinite precisions.
 
 ### Added
 

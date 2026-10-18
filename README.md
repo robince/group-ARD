@@ -102,7 +102,12 @@ hyperpriors. The group size enters through the sum of the `γ_j`, so no separate
 group-size factor is needed. If the numerator of the `α` update is not positive,
 which can happen when `n` is the sum of small weights, the always-positive EM
 update is used for that step instead. With `prior="GroupARD"` or `"ARD"`, a group
-is pruned once `λ_g` reaches or exceeds `threshold_lambda`; `prior="Ridge"` never prunes. Iteration stops when the L1 change in the coefficients falls
+is pruned once `λ_g` reaches or exceeds `threshold_lambda`; `prior="Ridge"` never prunes.
+A group whose columns are all constant carries no information. With the default
+hyperprior its precision settles at the hyperprior's mode `lambda_1/lambda_2` and
+it stays, with coefficient 0; with `lambda_1=0`, `L` has no finite optimum for it
+(it increases as `λ_g → 0`), so it is reported with `λ_g = 0` and removed, with a
+warning. Iteration stops when the L1 change in the coefficients falls
 below `tol`, and the posterior is then recomputed under the final
 hyperparameters, so `coef_`, `sigma_`, `alpha_` and `lambda_` always agree with
 each other.

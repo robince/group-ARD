@@ -255,6 +255,37 @@ def test_invalid_parameters(params, name):
         GroupARDRegression(**params).fit(X, y)
 
 
+def test_predict_after_failed_first_fit_is_not_fitted():
+    from sklearn.exceptions import NotFittedError
+
+    est = GroupARDRegression(groups=[0])  # one label for two features
+    with pytest.raises(ValueError):
+        est.fit([[0.0, 0.0], [1.0, 1.0]], [0.0, 1.0])
+    with pytest.raises(NotFittedError):
+        est.predict([[0.0, 0.0]])
+
+
+def test_constant_feature_group_removed_with_warning_when_lambda_1_is_zero():
+    X, y = _data()
+    X[:, 5] = 2.0  # constant: zero after centring
+    with pytest.warns(UserWarning, match="no information"):
+        est = GroupARDRegression(lambda_1=0.0).fit(X, y)
+    assert not est.active_mask_[5]
+    assert est.group_lambda_[5] == 0.0
+    # With the default hyperprior the feature stays, at the prior mode.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        default = GroupARDRegression().fit(X, y)
+    assert default.coef_[5] == 0.0
+
+
+def test_overflowing_input_raises_clear_error():
+    with pytest.raises(ValueError, match="Rescale"):
+        GroupARDRegression(prior="Ridge", fit_intercept=False).fit(
+            np.array([[-1e155], [1e155]]), np.array([-1.0, 1.0])
+        )
+
+
 @pytest.mark.parametrize("name", ["alpha_init", "alpha_threshold"])
 def test_old_parameter_names_are_rejected(name):
     # D3: renamed outright, so old calls fail loudly; in particular alpha_init

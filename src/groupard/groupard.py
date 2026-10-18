@@ -209,6 +209,14 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
             lambda_2=self.lambda_2,
             compute_score=self.compute_score,
         )
+        no_information = np.flatnonzero(result.group_lambda == 0)
+        if no_information.size:
+            warnings.warn(
+                f"Groups with codes {no_information.tolist()} (see groups_) have only "
+                "constant columns, so they carry no information and, with "
+                "lambda_1=0, have no finite precision estimate; they were removed.",
+                UserWarning,
+            )
         if result.converged:
             if self.verbose:
                 print(f"Converged after {result.n_iter} iterations")
@@ -236,6 +244,11 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         else:
             self.intercept_ = 0.0
         return self
+
+    def __sklearn_is_fitted__(self) -> bool:
+        # validate_data sets n_features_in_ before the remaining checks in fit,
+        # so a failed first fit must not look fitted.
+        return hasattr(self, "coef_")
 
     def predict(
         self, X: ArrayLike, return_std: bool = False

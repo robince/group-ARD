@@ -362,19 +362,64 @@ def test_default_alpha_init_is_inverse_variance():
     assert_allclose(default.coef, explicit.coef, rtol=1e-12)
 
 
-@pytest.mark.parametrize("lambda_2", [0.0, 1e-6])
-def test_zero_column_with_flat_shape_prior_is_pruned_cleanly(lambda_2):
+def _zero_column_problem():
     rng = np.random.RandomState(11)
     X = np.c_[rng.randn(20, 2), np.zeros(20)]
     y = X[:, 0] + 0.1 * rng.randn(20)
-    X, y = X - X.mean(axis=0), y - y.mean()
+    return X - X.mean(axis=0), y - y.mean()
+
+
+@pytest.mark.parametrize("lambda_2", [0.0, 1e-6, 1.0])
+def test_zero_column_with_flat_shape_prior_has_boundary_optimum(lambda_2):
+    # With lambda_1 = 0 an all-zero column gives a group objective that is flat
+    # (lambda_2 = 0) or increasing as its precision goes to 0, so there is no
+    # finite optimum: it is reported at the boundary (0) and removed.
+    X, y = _zero_column_problem()
+    groups = np.arange(3)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        res = fit_group_ard(X, y, np.arange(3), lambda_1=0.0, lambda_2=lambda_2)
+        res = fit_group_ard(X, y, groups, lambda_1=0.0, lambda_2=lambda_2, prune=False)
+    assert res.group_lambda[2] == 0.0
+    assert not res.active[2] and res.active[0]
     assert not np.any(np.isnan(res.group_lambda))
-    assert res.group_lambda[2] == np.inf
-    assert not res.active[2]
-    assert res.active[0]
+    hyper = (1e-6, 1e-6, 0.0, lambda_2)
+    lam = res.group_lambda.copy()
+    lam[2] = 1.0
+    at_one = _log_objective(X, y, groups, lam, res.alpha, hyper)
+    lam[2] = 0.5
+    at_half = _log_objective(X, y, groups, lam, res.alpha, hyper)
+    if lambda_2 > 0:
+        assert at_half > at_one
+    else:
+        assert_allclose(at_half, at_one, rtol=1e-12)
+
+
+@pytest.mark.parametrize("svd", [False, True])
+def test_zero_column_with_default_hyperprior_stays_at_prior_mode(svd, monkeypatch):
+    # With lambda_1 > 0 the zero column's precision settles at the hyperprior
+    # mode lambda_1 / lambda_2, it stays active, and its coefficient is exactly 0,
+    # in the SVD form as well.
+    if svd:
+        monkeypatch.setattr(solver_module, "_SVD_THRESHOLD_ITER", 0.0)
+        monkeypatch.setattr(solver_module, "_SVD_THRESHOLD_FINAL", 0.0)
+    X, y = _zero_column_problem()
+    res = fit_group_ard(X, y, np.arange(3), prune=False)
+    assert res.active[2]
+    assert res.coef[2] == 0.0
+    assert_allclose(res.group_lambda[2], 1.0)
+    assert_allclose(res.sigma[2, 2], 1.0, rtol=1e-12)
+
+
+def test_overflowing_input_raises_clear_error():
+    X = np.array([[-1e155], [1e155]])
+    with pytest.raises(ValueError, match="Rescale"):
+        fit_group_ard(X, np.array([-1.0, 1.0]), np.array([0]))
+
+
+def test_non_finite_input_raises():
+    X = np.array([[np.nan], [1.0]])
+    with pytest.raises(ValueError, match="finite"):
+        fit_group_ard(X, np.array([-1.0, 1.0]), np.array([0]))
 
 
 def test_empty_model_noise_precision_is_its_optimum():
