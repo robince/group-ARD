@@ -135,14 +135,14 @@ def test_auto_switches_from_dual_to_primal_and_caches_gram(monkeypatch):
 
         monkeypatch.setattr(solver_module, name, wrapper)
     gram_builds = []
-    original_get = solver_module._GramCache.get
+    original_get = solver_module._ActiveCache.get
 
     def counting_get(self, X_, idx):
         if self.idx is None:
             gram_builds.append(idx.size)
         return original_get(self, X_, idx)
 
-    monkeypatch.setattr(solver_module._GramCache, "get", counting_get)
+    monkeypatch.setattr(solver_module._ActiveCache, "get", counting_get)
     res = fit_group_ard(X, y, np.arange(60), max_iter=50)
     assert calls[0] == "_posterior_dual"
     assert "_posterior_primal" in calls
@@ -589,3 +589,83 @@ def test_posterior_forms_agree_for_identical_hyperparameters(shape, design):
     for post in (primal, svd):
         F = post.sigma_factor
         assert_allclose(F.T @ F, sigma, rtol=1e-9, atol=1e-13)
+
+
+def _near_interpolating(shape=(40, 120), alpha=1e10, seed=16, weights=None):
+    """Centred data, prior precisions and a noise precision that make t ~ 1e13."""
+    rng = np.random.RandomState(seed)
+    n, p = shape
+    w = np.ones(n) if weights is None else weights
+    X = rng.randn(n, p) * 10.0 ** rng.uniform(-1, 1, p)
+    y = X[:, :5] @ rng.randn(5) + rng.randn(n)
+    X = (X - np.average(X, axis=0, weights=w)) * np.sqrt(w)[:, None]
+    y = (y - np.average(y, weights=w)) * np.sqrt(w)
+    return X, y, 10.0 ** rng.uniform(-2, 2, p), alpha
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_row_reduction_removes_the_direction_lost_to_centring(weighted):
+    n = 40
+    weights = np.random.RandomState(17).uniform(0.5, 3.0, n) if weighted else None
+    X, y, d, alpha = _near_interpolating(weights=weights)
+    idx = np.arange(X.shape[1])
+    col_sq = np.sum(X**2, axis=0)
+    cache = solver_module._ActiveCache()
+    limit = solver_module._SVD_THRESHOLD_ITER
+    with pytest.raises(solver_module._IllConditioned):
+        solver_module._posterior_dual(X, y, d, alpha, limit)
+    trace = alpha * np.sum(col_sq / d)
+    dual = solver_module._posterior_dual_reduced(
+        X, y, idx, d, alpha, col_sq, cache, limit, trace
+    )
+    assert cache.rows.X.shape == (n - 1, X.shape[1])
+    svd = solver_module._posterior_svd(X, y, d, alpha, False)
+    assert_allclose(dual.mu, svd.mu, rtol=1e-8, atol=1e-10)
+    assert_allclose(dual.gamma, svd.gamma, rtol=1e-8)
+    assert_allclose(dual.logdet_sigma, svd.logdet_sigma, rtol=1e-10)
+    # Both residuals are ~1e-13 of ||y||, so allow for round-off in y itself.
+    assert_allclose(dual.rss, svd.rss, rtol=1e-6, atol=1e-28 * n * (y @ y))
+
+
+def test_row_reduction_is_not_used_when_dropped_directions_could_matter():
+    # At t ~ 1e30 a component at round-off level can exceed the identity term.
+    X, y, d, alpha = _near_interpolating(alpha=1e27)
+    col_sq = np.sum(X**2, axis=0)
+    with pytest.raises(solver_module._IllConditioned):
+        solver_module._posterior_dual_reduced(
+            X, y, np.arange(X.shape[1]), d, alpha, col_sq, solver_module._ActiveCache(),
+            solver_module._SVD_THRESHOLD_ITER, alpha * np.sum(col_sq / d),
+        )
+
+
+def test_row_reduction_ignores_column_scale():
+    # Column 0 is the only one with a component along the last direction. It must
+    # be kept although the column is tiny: its prior precision may be tiny too.
+    X = np.random.RandomState(18).randn(6, 12)
+    X[-1] = 0.0
+    X[-1, 0] = 1.0
+    X[:, 0] *= 1e-15
+    y = np.ones(6)
+    rows = solver_module._RowReduction(X, y, np.sum(X**2, axis=0))
+    assert rows.X.shape == (6, 12)
+    assert_allclose(rows.X.T @ rows.X, X.T @ X, rtol=1e-10, atol=1e-28)
+
+
+def test_wide_fits_that_interpolate_do_not_need_an_svd_per_iteration(monkeypatch):
+    # With p > n and a weak hyperprior the noise precision grows until the fit
+    # interpolates. This used to run an SVD at almost every iteration.
+    rng = np.random.RandomState(0)
+    X = rng.randn(50, 250)
+    y = 50 * X[:, :10] @ rng.randn(10) + 20 * rng.randn(50)
+    X, y = X - X.mean(axis=0), y - y.mean()
+    calls = []
+    original = solver_module._posterior_svd
+
+    def counting_svd(*args):
+        calls.append(args[-1])
+        return original(*args)
+
+    monkeypatch.setattr(solver_module, "_posterior_svd", counting_svd)
+    res = fit_group_ard(X, y, _groups(250, 5), max_iter=100)
+    assert np.sum((y - X @ res.coef) ** 2) < 1e-6 * (y @ y)  # it does interpolate
+    assert calls == [True]  # only for the final covariance

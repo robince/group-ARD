@@ -15,11 +15,21 @@ With ``D = diag(lambda_{g(j)})`` over the active features and ``Z = X D^{-1/2}``
 the posterior covariance is ``D^{-1/2} (I + alpha Z'Z)^{-1} D^{-1/2}``. The
 matrix ``I + alpha Z'Z`` (primal form, size ``k``) or ``I + alpha Z Z'`` (dual
 form, size ``n``) has every eigenvalue at least 1, so its Cholesky factor is
-accurate while its largest eigenvalue ``1 + t`` is moderate; ``t`` is bounded by
-the trace of ``alpha Z'Z`` and, more tightly, by the largest absolute row sum. When ``t`` is large the identity term is swamped in floating point,
-so the posterior is computed from a singular value decomposition of ``Z``
-instead, which keeps the identity exact. The final posterior, which gives the
-returned covariance, uses a stricter bound than the iterations.
+accurate while its condition number is moderate. The condition number is at most
+``1 + t``, where ``t``, the largest eigenvalue of ``alpha Z'Z``, is bounded by its
+trace; it is estimated from the Cholesky factor only when that bound is large.
+
+With more features than samples the noise precision often becomes very large, and
+so does ``t``. Centring leaves one direction of the sample space (the constant
+vector) in which ``Z`` is zero, so the dual matrix has an eigenvalue of exactly 1
+and looks badly conditioned, although neither ``y`` nor ``Z`` has a component in
+that direction. Such directions are rotated out of the problem when this happens
+(see :class:`_RowReduction`).
+
+If the matrix is still badly conditioned, the posterior is computed from a
+singular value decomposition of ``Z`` instead, which keeps the identity exact.
+The final posterior, which gives the returned covariance, uses a stricter test,
+on ``t`` itself, than the iterations.
 """
 
 from __future__ import annotations
@@ -29,6 +39,7 @@ from typing import Callable, Literal
 
 import numpy as np
 from scipy.linalg import LinAlgError, cho_solve, cholesky, solve_triangular, svd
+from scipy.linalg.lapack import dpocon, dtrtri
 
 __all__ = ["GroupARDResult", "IterationState", "fit_group_ard"]
 
@@ -43,13 +54,18 @@ _RSS_CANCELLATION_RATIO = 1e-6
 # cancellation-free form gamma_j = [M^{-1} (M - I)]_jj instead.
 _GAMMA_CANCELLATION = 1e-4
 
-# Bounds on t, the largest eigenvalue of alpha Z'Z, above which the SVD-based
-# computation replaces Cholesky. The relative error of the smallest posterior variances from Cholesky
-# is about eps * t. During iterations the updates need only gamma (computed
-# without cancellation), the mean and the residual, so up to ~1e-6 is accepted;
-# the returned covariance must keep at least half the significant digits.
+# Limits above which the SVD-based computation replaces Cholesky. During
+# iterations the updates need only gamma, the mean and the residual, whose
+# relative errors are about eps times the condition number, so up to ~1e-6 is
+# accepted. For the returned covariance the limit applies to t, the largest
+# eigenvalue of alpha Z'Z: the relative error of the smallest posterior variances
+# is about eps * t, and at least half the significant digits must be kept.
 _SVD_THRESHOLD_ITER = 1e-6 / _EPS
 _SVD_THRESHOLD_FINAL = 1.0 / np.sqrt(_EPS)
+
+# Largest total eigenvalue of alpha Z'Z that a row reduction may ignore; it is
+# compared with the identity, so this is a relative error.
+_MAX_DROPPED = 1e-8
 
 
 @dataclass(frozen=True)
@@ -130,6 +146,17 @@ def _check_bound(A, bound):
         raise _IllConditioned
 
 
+def _check_condition(M, L, max_cond):
+    """Raise _IllConditioned if M = L L' has a condition number above ``max_cond``.
+
+    Uses LAPACK's O(m^2) estimate in the 1-norm.
+    """
+    if max_cond is not None:
+        rcond, info = dpocon(L, np.abs(M).sum(axis=0).max(), uplo="L")
+        if info != 0 or not rcond * max_cond >= 1.0:
+            raise _IllConditioned
+
+
 @dataclass
 class _Posterior:
     mu: np.ndarray  # posterior mean of the active weights
@@ -139,12 +166,25 @@ class _Posterior:
     sigma_factor: np.ndarray | None = None  # F with Sigma = F'F
 
 
-class _GramCache:
-    """Gram matrix of the active columns, shrunk as features are pruned."""
+class _ActiveCache:
+    """Quantities reused between iterations: active columns, Gram matrix, row reduction."""
 
     def __init__(self) -> None:
         self.idx: np.ndarray | None = None
         self.gram: np.ndarray | None = None
+        self.rows: _RowReduction | None = None
+        self.source: np.ndarray | None = None
+        self.columns_idx: np.ndarray | None = None
+        self.columns: np.ndarray | None = None
+
+    def get_columns(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        if idx.size == X.shape[1]:
+            return X
+        if self.source is not X or not np.array_equal(self.columns_idx, idx):
+            self.columns = X[:, idx]
+            self.columns_idx = idx
+            self.source = X
+        return self.columns
 
     def get(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
         if self.idx is None:
@@ -158,7 +198,33 @@ class _GramCache:
         return self.gram
 
 
-def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=None):
+class _RowReduction:
+    """Rotation of the rows of X and y that drops directions in which X is zero.
+
+    With ``Q`` an orthonormal basis of the remaining directions, the posterior
+    given ``Q'X`` and ``Q'y`` is the same, except that the part of ``y`` outside
+    the span of ``Q`` must be added to the residual sum of squares. A direction
+    ``u`` is dropped only if ``|u'x_j|`` is at round-off level relative to
+    ``||x_j||`` for every column, so the choice does not depend on column scales.
+    """
+
+    def __init__(self, X: np.ndarray, y: np.ndarray, col_sq: np.ndarray) -> None:
+        norms = np.sqrt(np.where(col_sq > 0, col_sq, 1.0))
+        U, sv, _ = _svd(X / norms, full_matrices=False)
+        cutoff = max(X.shape) * _EPS * sv[0]
+        Q = U[:, sv > cutoff]
+        # The dropped part of alpha Z'Z has a trace of at most ``dropped`` times
+        # that of alpha Z'Z itself.
+        self.dropped = (X.shape[0] - Q.shape[1]) * cutoff**2
+        self.X = Q.T @ X
+        self.y = Q.T @ y
+        outside = y - Q @ self.y
+        self.rss = float(outside @ outside)
+
+
+def _posterior_primal(
+    X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=None, max_cond=None
+):
     """Posterior from a Cholesky factor of the k x k matrix I + alpha Z'Z."""
     k = idx.size
     s = 1.0 / np.sqrt(d)
@@ -167,7 +233,9 @@ def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=Non
     M = A.copy()
     M[np.diag_indices(k)] += 1.0
     L = cholesky(M, lower=True, check_finite=False)
-    L_inv = solve_triangular(L, np.eye(k), lower=True, check_finite=False)
+    _check_condition(M, L, max_cond)
+    # M's eigenvalues are at least 1, so L has no zero pivot and dtrtri cannot fail.
+    L_inv = dtrtri(L, lower=1)[0]
     xty = Xty[idx]
     mu = alpha * s * cho_solve((L, True), s * xty, check_finite=False)
     # gamma_j = 1 - d_j Sigma_jj = 1 - [M^{-1}]_jj = [M^{-1} A]_jj. The first form
@@ -185,7 +253,7 @@ def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=Non
     return _Posterior(mu, gamma, float(logdet), float(rss), factor)
 
 
-def _posterior_dual(Xa, y, d, alpha, bound=None):
+def _posterior_dual(Xa, y, d, alpha, max_cond=None):
     """Posterior from a Cholesky factor of the n x n matrix I + alpha Z Z'.
 
     Used during iterations only; the final posterior of a wide design, which
@@ -195,9 +263,9 @@ def _posterior_dual(Xa, y, d, alpha, bound=None):
     s = 1.0 / np.sqrt(d)
     Z = Xa * s
     B = alpha * (Z @ Z.T)
-    _check_bound(B, bound)
     B[np.diag_indices(n)] += 1.0
     R = cholesky(B, lower=True, check_finite=False)
+    _check_condition(B, R, max_cond)
     W = solve_triangular(R, Z, lower=True, check_finite=False)
     resid = cho_solve((R, True), y, check_finite=False)  # B^{-1} y = y - X mu
     mu = alpha * s * (Z.T @ resid)
@@ -208,11 +276,17 @@ def _posterior_dual(Xa, y, d, alpha, bound=None):
 
 
 def _posterior_svd(Xa, y, d, alpha, need_sigma):
-    """Posterior from the thin SVD Z = U S V', for badly conditioned problems."""
+    """Posterior from the SVD Z = U S V'.
+
+    Used for badly conditioned problems, and for the covariance of wide designs.
+    """
     n, k = Xa.shape
     s = 1.0 / np.sqrt(d)
     Z = Xa * s
-    U, sv, Vt = _svd(Z, full_matrices=False)
+    # The covariance of a wide design also needs a basis of the null space of Z.
+    wide = need_sigma and k > n
+    U, sv, Vt_full = _svd(Z, full_matrices=wide)
+    Vt = Vt_full[: sv.size]
     t = alpha * sv**2
     f = 1.0 / (1.0 + t)  # eigenvalues of M^{-1} on the row space of Z
     Uty = U.T @ y
@@ -226,12 +300,10 @@ def _posterior_svd(Xa, y, d, alpha, need_sigma):
         resid += y - U @ Uty
     factor = None
     if need_sigma:
-        if sv.size < k:
-            # M^{-1} = V_full diag(f, 1, ..., 1) V_full': a sum of positive
-            # terms, so the null-space part is accurate and Sigma is PSD.
-            Vt = _svd(Z, full_matrices=True)[2]
-            f = np.concatenate([f, np.ones(k - sv.size)])
-        factor = (np.sqrt(f)[:, None] * Vt) * s[None, :]  # Sigma = F'F
+        # M^{-1} = V_full diag(f, 1, ..., 1) V_full': a sum of positive terms, so
+        # the null-space part is accurate and Sigma is PSD.
+        f_full = np.concatenate([f, np.ones(k - sv.size)])
+        factor = (np.sqrt(f_full)[:, None] * Vt_full) * s[None, :]  # Sigma = F'F
     return _Posterior(mu, gamma, float(logdet), float(resid @ resid), factor)
 
 
@@ -249,18 +321,38 @@ def _posterior(X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=
     use_primal = solver == "primal" or (solver == "auto" and idx.size <= X.shape[0])
     threshold = _SVD_THRESHOLD_FINAL if need_sigma else _SVD_THRESHOLD_ITER
     # The trace bounds the largest eigenvalue of alpha Z'Z and is cheap; only if
-    # it is too large is the tighter Gershgorin bound computed on the matrix.
+    # it is too large are the costlier, tighter tests needed.
     trace_bound = alpha * np.sum(col_sq[idx] / d)
-    bound = None if trace_bound <= threshold else threshold
+    limit = None if trace_bound <= threshold else threshold
     try:
         if use_primal:
             gram = cache.get(X, idx)
-            return _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound)
+            test = {"bound": limit} if need_sigma else {"max_cond": limit}
+            return _posterior_primal(
+                X, y, idx, d, alpha, Xty, yty, gram, need_sigma, **test
+            )
         if not need_sigma:
-            return _posterior_dual(X[:, idx], y, d, alpha, bound)
+            return _posterior_dual_reduced(
+                X, y, idx, d, alpha, col_sq, cache, limit, trace_bound
+            )
     except LinAlgError:
         pass
-    return _posterior_svd(X[:, idx], y, d, alpha, need_sigma)
+    return _posterior_svd(cache.get_columns(X, idx), y, d, alpha, need_sigma)
+
+
+def _posterior_dual_reduced(X, y, idx, d, alpha, col_sq, cache, limit, trace_bound):
+    """Dual form, dropping empty row directions once they spoil the conditioning."""
+    if cache.rows is None:
+        try:
+            return _posterior_dual(cache.get_columns(X, idx), y, d, alpha, limit)
+        except LinAlgError:
+            cache.rows = _RowReduction(X, y, col_sq)
+    rows = cache.rows
+    if rows.dropped * trace_bound > _MAX_DROPPED:
+        raise _IllConditioned
+    post = _posterior_dual(cache.get_columns(rows.X, idx), rows.y, d, alpha, limit)
+    post.rss += rows.rss
+    return post
 
 
 def _log_evidence(post, d, group_lambda_active, alpha, n_eff, hyper):
@@ -424,7 +516,7 @@ def fit_group_ard(
     coef = np.zeros(n_features)
     coef_old = None
     scores = [] if compute_score else None
-    cache = _GramCache()
+    cache = _ActiveCache()
     converged = False
 
     def score_of(post, idx, d):
