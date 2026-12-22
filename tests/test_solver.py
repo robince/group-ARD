@@ -689,3 +689,24 @@ def test_group_codes_with_gaps_raise(groups):
     X, y = _centred_problem(20, 3)
     with pytest.raises(ValueError, match="without gaps"):
         fit_group_ard(X, y, np.array(groups))
+
+
+def test_row_reduction_is_checked_correctly_for_small_noise_precision():
+    # As above, but at alpha = 1e-20. By hand, with u, v = (w_1 +- w_2) / sqrt(2):
+    # t_u = 2e16 and t_v = 2e-16, so gamma = [0.5, 0.5, 0], E[u] = 1 / sqrt(2) and
+    # E[v] = sqrt(2), giving E[w] = [1.5, -0.5, 0].
+    X = np.array([[1e18, 1e18, 0.0], [100.0, -100.0, 0.0]])
+    y = np.array([1e18, 1e18])
+    for solver in ("auto", "primal", "dual"):
+        res = fit_group_ard(X, y, np.arange(3), alpha_init=1e-20, max_iter=1, solver=solver)
+        expected = (0.5 + 2e-6) / (np.array([1.5, -0.5]) ** 2 + 2e-6)
+        assert_allclose(res.group_lambda[:2], expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("which", ["X", "y"])
+def test_complex_input_raises(which):
+    X, y = _centred_problem(20, 3)
+    data = {"X": X, "y": y}
+    data[which] = data[which] * 1j
+    with pytest.raises(ValueError, match="[Cc]omplex"):
+        fit_group_ard(data["X"], data["y"], np.arange(3))

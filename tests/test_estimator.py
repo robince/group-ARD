@@ -399,3 +399,27 @@ def test_failed_refit_does_not_leave_a_mixed_state():
         est.fit(renamed, y, sample_weight=-np.ones(20))
     with pytest.raises(NotFittedError):
         est.predict(renamed)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_large_constant_column_adds_no_predictive_variance(weighted):
+    # The rounded mean of this column differs from its value by about 128.
+    X = np.full((10, 1), 1e18 + 128)
+    y = np.arange(10.0)
+    sw = np.linspace(0.3, 1.7, 10) if weighted else None
+    est = GroupARDRegression().fit(X, y, sample_weight=sw)
+    assert est.X_offset_[0] == X[0, 0]
+    _, std = est.predict(X, return_std=True)
+    assert_allclose(std, 1 / np.sqrt(est.alpha_), rtol=1e-12)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_large_constant_target_is_centred_exactly(weighted):
+    y = np.full(10, 1e18 + 128)
+    sw = np.linspace(0.3, 1.7, 10) if weighted else None
+    X = np.arange(10.0)[:, None]
+    est = GroupARDRegression().fit(X, y, sample_weight=sw)
+    ref = GroupARDRegression().fit(X, np.zeros(10), sample_weight=sw)
+    assert est.intercept_ == y[0]
+    assert est.coef_[0] == 0
+    assert_allclose(est.alpha_, ref.alpha_)

@@ -183,15 +183,14 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
             X = X.copy()
         n_eff = X.shape[0] if sample_weight is None else float(sample_weight.sum())
 
-        y_mean = np.average(y, weights=sample_weight)
+        # The computed mean of constant data can be off by round-off, so use the
+        # constant itself; centring then gives exact zeros here and in predict.
+        y_mean = y[0] if np.all(y == y[0]) else np.average(y, weights=sample_weight)
         y_var = np.average((y - y_mean) ** 2, weights=sample_weight)
         if self.fit_intercept:
             X_offset = np.average(X, axis=0, weights=sample_weight)
-            # The mean of a constant column can be off by round-off; centre such
-            # columns to exactly zero, so that they are seen to be uninformative.
-            constant = np.all(X == X[0], axis=0)
+            X_offset = np.where(np.all(X == X[0], axis=0), X[0], X_offset)
             X -= X_offset
-            X[:, constant] = 0.0
             y -= y_mean
         else:
             X_offset = np.zeros(n_features)

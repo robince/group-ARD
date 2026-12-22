@@ -351,9 +351,9 @@ def _posterior_dual_reduced(X, y, idx, d, alpha, col_sq, cache, limit, trace_bou
     if rows.dropped * trace_bound > _MAX_DROPPED:
         raise _IllConditioned
     post = _posterior_dual(cache.get_columns(rows.X, idx), rows.y, d, alpha, limit)
-    # The dropped directions add alpha Z'u u'y to the posterior mean of D^{1/2} w.
-    # It is negligible unless they carry a large part of y at a large alpha.
-    dropped_mean = np.sqrt(alpha * rows.dropped * trace_bound) * np.sqrt(alpha * rows.rss)
+    # The dropped directions u add at most alpha ||Z'u|| |u'y| to the posterior mean
+    # of D^{1/2} w, and alpha ||Z'u||^2 <= rows.dropped * trace_bound.
+    dropped_mean = np.sqrt(rows.dropped * trace_bound) * np.sqrt(alpha * rows.rss)
     if not dropped_mean <= _MAX_DROPPED * np.sqrt(np.sum(d * post.mu**2)):
         raise _IllConditioned
     post.rss += rows.rss
@@ -470,6 +470,8 @@ def fit_group_ard(
     objective has no finite optimum, so it is reported with precision 0 and
     removed whatever ``prune`` is.
     """
+    if np.iscomplexobj(X) or np.iscomplexobj(y):
+        raise ValueError("Complex data not supported: X and y must be real.")
     X = np.asarray(X, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     groups = np.asarray(groups)
