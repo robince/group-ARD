@@ -438,3 +438,8 @@ def test_constant_target_without_intercept_starts_from_its_mean_square(prior, ji
         est = GroupARDRegression(prior=prior, fit_intercept=False).fit(X, y)
         assert est.coef_[0] != 0
         assert_allclose(est.coef_[0], est.coef_[1], rtol=1e-8)
+
+
+def test_constant_target_with_flat_noise_prior_raises_the_documented_error():
+    with pytest.raises(FloatingPointError, match="alpha_2 > 0"):
+        GroupARDRegression(alpha_2=0).fit([[1], [2]], [1, 1])

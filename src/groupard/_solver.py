@@ -231,6 +231,8 @@ class _RowReduction:
         self.y = Q.T @ y
         outside = y - Q @ self.y
         self.rss = float(outside @ outside)
+        if self.rss <= (max(X.shape) * _EPS) ** 2 * (y @ y):
+            self.rss = 0.0  # y lies in the span of Q, up to round-off
 
 
 def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=None):
@@ -388,6 +390,11 @@ def _log_evidence(post, d, group_lambda_active, alpha, n_eff, hyper):
         - n_eff * np.log(2.0 * np.pi)
     )
     return float(score)
+
+
+def _divide(numer, denom):
+    """Division of non-negative floats that returns inf for a zero denominator."""
+    return numer / denom if denom > 0 else np.inf
 
 
 def _readonly_copy(a):
@@ -578,12 +585,15 @@ def fit_group_ard(
         group_lambda[present] = new_lambda[present]
 
         # n_eff - sum(gamma), without cancellation when the fit nearly interpolates.
-        alpha_numer = (n_eff - n_samples) + post.resid_dof + 2.0 * alpha_1
-        if alpha_numer > 0:
-            alpha_new = alpha_numer / (post.rss + 2.0 * alpha_2)
+        if gamma.sum() < 0.5 * n_samples:
+            alpha_numer = n_eff - gamma.sum() + 2.0 * alpha_1
         else:
-            alpha_new = (n_eff + 2.0 * alpha_1) / (
-                post.rss + gamma.sum() / alpha + 2.0 * alpha_2
+            alpha_numer = (n_eff - n_samples) + post.resid_dof + 2.0 * alpha_1
+        if alpha_numer > 0:
+            alpha_new = _divide(alpha_numer, post.rss + 2.0 * alpha_2)
+        else:
+            alpha_new = _divide(
+                n_eff + 2.0 * alpha_1, post.rss + gamma.sum() / alpha + 2.0 * alpha_2
             )
         if not (np.isfinite(alpha_new) and alpha_new > 0):
             raise FloatingPointError(
@@ -631,12 +641,13 @@ def fit_group_ard(
         post = _posterior(
             X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=True
         )
+        post.mu[no_info[idx]] = 0.0  # remove round-off from the SVD form
         coef[idx] = post.mu
         sigma_factor = post.sigma_factor
         sigma = sigma_factor.T @ sigma_factor
     else:
         # With no features left, the noise precision has a closed-form optimum.
-        alpha = (n_eff + 2.0 * alpha_1) / (yty + 2.0 * alpha_2)
+        alpha = _divide(n_eff + 2.0 * alpha_1, yty + 2.0 * alpha_2)
         if not (np.isfinite(alpha) and alpha > 0):
             raise FloatingPointError(
                 "The noise precision diverged (y is identically zero); use alpha_2 > 0."

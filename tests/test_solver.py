@@ -766,3 +766,36 @@ def test_resid_dof_is_rows_minus_sum_of_gamma(shape, alpha):
     for post in posts:
         assert_allclose(post.resid_dof, np.trace(np.linalg.inv(B)), rtol=1e-7)
         assert_allclose(post.resid_dof, shape[0] - post.gamma.sum(), rtol=1e-7)
+
+
+def test_zero_column_has_exactly_zero_coefficient_in_the_final_posterior():
+    X, y = _centred_problem(12, 20, seed=21)
+    X[:, 1] = 0.0
+    res = fit_group_ard(X, y, np.zeros(20, dtype=int), prune=False)
+    assert res.coef[1] == 0
+    assert np.all(np.delete(res.coef, 1) != 0)
+
+
+def test_zero_residual_with_flat_noise_prior_raises_the_documented_error():
+    with pytest.raises(FloatingPointError, match="alpha_2 > 0"):
+        fit_group_ard(np.ones((2, 1)), np.zeros(2), np.array([0]), alpha_2=0.0)
+
+
+def test_row_reduction_adds_no_residual_for_a_response_in_the_row_space():
+    # X has rank 1 and y is proportional to its columns, so rss = 5 / (1 + t)^2 with
+    # t = 5e18, and with one lost degree of freedom n - gamma = 1 + 1 / (1 + t).
+    X = np.array([[2.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    res = fit_group_ard(
+        X, np.array([2.0, 1.0]), np.arange(3), alpha_init=1e18, alpha_1=0.0, alpha_2=0.0,
+        max_iter=1,
+    )
+    assert_allclose(res.alpha, 5e36, rtol=1e-6)
+
+
+def test_tiny_total_weight_is_not_lost_in_the_noise_update():
+    # gamma = 5e-19 and n_eff = 2e-18, so the update is 1.5e-18 / 2e-18.
+    res = fit_group_ard(
+        np.array([[5e-10], [-5e-10]]), np.array([1e-9, -1e-9]), np.array([0]), n_eff=2e-18,
+        alpha_init=1.0, alpha_1=0.0, alpha_2=0.0, max_iter=1,
+    )
+    assert_allclose(res.alpha, 0.75, rtol=1e-9)
