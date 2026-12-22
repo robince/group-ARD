@@ -9,6 +9,7 @@ MATRIX=(
   "3.11 1.7.2 highest"
   "3.12 1.8.0 highest"
   "3.13 1.9.1 highest"
+  "3.14 1.10.0 highest"
 )
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

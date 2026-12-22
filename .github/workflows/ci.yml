@@ -22,6 +22,7 @@ jobs:
           - { python: "3.11", sklearn: "1.7.2", resolution: "highest" }
           - { python: "3.12", sklearn: "1.8.0", resolution: "highest" }
           - { python: "3.13", sklearn: "1.9.1", resolution: "highest" }
+          - { python: "3.14", sklearn: "1.10.0", resolution: "highest" }
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
