@@ -72,7 +72,8 @@ ax.legend(frameon=False)
 # their coefficients, and the matching block of `sigma_` gives its posterior
 # standard deviation. The dashed lines are the true additive effects; for
 # :math:`x_0` and :math:`x_1` this is the interaction averaged over the other
-# variable. All curves are centred.
+# variable. The columns are centred over the grid, so the curves and their
+# intervals describe the centred effects.
 grid = np.linspace(0.01, 0.99, 100)
 interaction = 10 * (1 - np.cos(np.pi * grid)) / (np.pi * grid)
 truth = [interaction, interaction, 20 * (grid - 0.5) ** 2, 10 * grid, 5 * grid, 0 * grid]
@@ -84,15 +85,15 @@ kept = np.flatnonzero(regressor.active_mask_)
 fig, axes = plt.subplots(2, 3, figsize=(10, 5.5), sharex=True, sharey=True, layout="constrained")
 for g, ax in enumerate(axes.flat):
     columns = features[:, groups == g]
+    columns = columns - columns.mean(axis=0)
     effect = columns @ regressor.coef_[groups == g]
     std = np.zeros_like(grid)
     if regressor.active_mask_[groups == g].all():
         block = np.ix_(groups[kept] == g, groups[kept] == g)
         std = np.sqrt(np.einsum("ij,jk,ik->i", columns, regressor.sigma_[block], columns))
-    shift = effect.mean()
-    ax.fill_between(grid, effect - shift - 1.96 * std, effect - shift + 1.96 * std,
+    ax.fill_between(grid, effect - 1.96 * std, effect + 1.96 * std,
                     color=BLUE, alpha=0.2, linewidth=0, label="95% credible interval")
-    ax.plot(grid, effect - shift, color=BLUE, linewidth=2, label="estimate")
+    ax.plot(grid, effect, color=BLUE, linewidth=2, label="estimate")
     ax.plot(grid, truth[g] - truth[g].mean(), color="#383838", linestyle="--",
             linewidth=1.5, label="true effect")
     ax.set_title(f"$x_{g}$" + (" (irrelevant)" if g == 5 else ""))

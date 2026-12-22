@@ -196,8 +196,9 @@ differences in implementation and output:
   be far too narrow. This also happens with `ARDRegression`, and `alpha_` is then
   not an estimate of the noise.
 - **A higher maximised evidence does not mean better groups.** Splitting a group
-  can only increase the maximum, so the maximum for ARD is at least as high as for
-  Group ARD. Use cross-validation to compare groupings.
+  can only increase the maximum of the evidence itself (without the hyperprior
+  terms, which are negligible at their defaults), so the maximum for ARD is at
+  least as high as for Group ARD. Use cross-validation to compare groupings.
 - **Scaling defines the prior.** All features in a group share one prior variance
   for their coefficients, so they should be on comparable scales. Standardise
   inside cross-validation (as in the quick start), or, for scientific basis
@@ -230,7 +231,7 @@ and SciPy. It expects:
 - with sample weights `w`, rows of the centred `X` and `y` multiplied by `√w`,
   and `n_eff=w.sum()` passed explicitly (the default, the number of rows, is
   right only without weights);
-- `groups` as integer codes `0 .. n_groups − 1`.
+- `groups` as integer codes `0 .. n_groups − 1`, without gaps.
 
 Its `callback` receives the state after every iteration, which the synthetic
 example uses to plot `R²` per iteration.

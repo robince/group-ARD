@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import sklearn
 from numpy.testing import assert_allclose
-from sklearn.exceptions import ConvergenceWarning
+from sklearn.exceptions import ConvergenceWarning, NotFittedError
 from sklearn.model_selection import GridSearchCV, KFold, cross_val_score, cross_validate
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -256,8 +256,6 @@ def test_invalid_parameters(params, name):
 
 
 def test_predict_after_failed_first_fit_is_not_fitted():
-    from sklearn.exceptions import NotFittedError
-
     est = GroupARDRegression(groups=[0])  # one label for two features
     with pytest.raises(ValueError):
         est.fit([[0.0, 0.0], [1.0, 1.0]], [0.0, 1.0])
@@ -374,3 +372,30 @@ def test_dataframe_feature_names():
     assert list(est.feature_names_in_) == list("abcdef")
     ref = GroupARDRegression().fit(X, y)
     assert_allclose(est.predict(df), ref.predict(X))
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_constant_column_is_exactly_uninformative(weighted):
+    # The mean of a constant column can differ from the constant by round-off
+    # (here 0.1), which must not be mistaken for signal.
+    rng = np.random.RandomState(0)
+    X = np.column_stack([np.full(30, 0.1), rng.randn(30)])
+    y = X[:, 1] + 0.1 * rng.randn(30)
+    sw = rng.uniform(0.5, 2.0, 30) if weighted else None
+    with pytest.warns(UserWarning, match="only constant columns"):
+        est = GroupARDRegression(lambda_1=0.0).fit(X, y, sample_weight=sw)
+    assert est.group_lambda_[0] == 0
+    assert est.coef_[0] == 0
+    np.testing.assert_array_equal(est.active_mask_, [False, True])
+
+
+def test_failed_refit_does_not_leave_a_mixed_state():
+    pd = pytest.importorskip("pandas")
+    rng = np.random.RandomState(0)
+    X, y = rng.randn(20, 2), rng.randn(20)
+    est = GroupARDRegression().fit(pd.DataFrame(X, columns=["a", "b"]), y)
+    renamed = pd.DataFrame(X, columns=["c", "d"])
+    with pytest.raises(ValueError):
+        est.fit(renamed, y, sample_weight=-np.ones(20))
+    with pytest.raises(NotFittedError):
+        est.predict(renamed)

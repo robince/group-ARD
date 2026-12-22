@@ -111,8 +111,10 @@ ax.legend(frameon=False)
 # The evidence of the single-precision model is far lower, so the data clearly
 # support a sparser prior. ARD reaches a higher evidence than Group ARD even
 # though its coefficients are worse. This is expected: Group ARD is ARD with the
-# precisions within each group set equal, and maximising over more precisions can
-# only increase the maximum. The maximised evidence is therefore not a fair
+# precisions within each group set equal, and maximising the evidence over more
+# precisions can only increase the maximum. (The scores also include the
+# hyperprior terms, which are negligible at their default values but would matter
+# with informative hyperpriors.) The maximised evidence is therefore not a fair
 # comparison between models with very different numbers of precisions; use
 # cross-validation for that.
 

@@ -669,3 +669,23 @@ def test_wide_fits_that_interpolate_do_not_need_an_svd_per_iteration(monkeypatch
     res = fit_group_ard(X, y, _groups(250, 5), max_iter=100)
     assert np.sum((y - X @ res.coef) ** 2) < 1e-6 * (y @ y)  # it does interpolate
     assert calls == [True]  # only for the final covariance
+
+
+@pytest.mark.parametrize("solver", ["auto", "primal", "dual"])
+def test_row_reduction_keeps_a_direction_that_carries_the_response(solver):
+    # The second row is at round-off level relative to the columns but holds all
+    # of y, and alpha is large enough for it to determine w_1 - w_2. By hand, in
+    # the rotated basis: E[w] = [1, -1, 0] and gamma = [0.5, 0.5, 0].
+    X = np.array([[1.0, 1.0, 0.0], [1e-16, -1e-16, 0.0]])
+    res = fit_group_ard(
+        X, np.array([0.0, 1.0]), np.arange(3), alpha_init=1e16, max_iter=1, solver=solver
+    )
+    assert res.active.all()
+    assert_allclose(res.group_lambda[:2], (0.5 + 2e-6) / (1.0 + 2e-6), rtol=1e-8)
+
+
+@pytest.mark.parametrize("groups", [[0, 0, 2], [1, 1, 2], [0, 1, 10**5]])
+def test_group_codes_with_gaps_raise(groups):
+    X, y = _centred_problem(20, 3)
+    with pytest.raises(ValueError, match="without gaps"):
+        fit_group_ard(X, y, np.array(groups))

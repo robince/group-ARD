@@ -63,8 +63,8 @@ _GAMMA_CANCELLATION = 1e-4
 _SVD_THRESHOLD_ITER = 1e-6 / _EPS
 _SVD_THRESHOLD_FINAL = 1.0 / np.sqrt(_EPS)
 
-# Largest total eigenvalue of alpha Z'Z that a row reduction may ignore; it is
-# compared with the identity, so this is a relative error.
+# Largest relative error that a row reduction may introduce, both in the posterior
+# precision (the dropped part of alpha Z'Z against the identity) and in the mean.
 _MAX_DROPPED = 1e-8
 
 
@@ -351,6 +351,11 @@ def _posterior_dual_reduced(X, y, idx, d, alpha, col_sq, cache, limit, trace_bou
     if rows.dropped * trace_bound > _MAX_DROPPED:
         raise _IllConditioned
     post = _posterior_dual(cache.get_columns(rows.X, idx), rows.y, d, alpha, limit)
+    # The dropped directions add alpha Z'u u'y to the posterior mean of D^{1/2} w.
+    # It is negligible unless they carry a large part of y at a large alpha.
+    dropped_mean = np.sqrt(alpha * rows.dropped * trace_bound) * np.sqrt(alpha * rows.rss)
+    if not dropped_mean <= _MAX_DROPPED * np.sqrt(np.sum(d * post.mu**2)):
+        raise _IllConditioned
     post.rss += rows.rss
     return post
 
@@ -492,7 +497,9 @@ def fit_group_ard(
         if not (np.isfinite(value) and value >= 0):
             raise ValueError(f"{name} must be non-negative and finite; got {value!r}.")
 
-    n_groups = int(groups.max()) + 1 if n_features else 0
+    n_groups = np.unique(groups).size
+    if n_features and groups.max() != n_groups - 1:
+        raise ValueError("groups must be integer codes 0 .. n_groups - 1 without gaps.")
     hyper = (alpha_1, alpha_2, lambda_1, lambda_2)
 
     if not (np.all(np.isfinite(X)) and np.all(np.isfinite(y))):

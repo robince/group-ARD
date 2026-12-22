@@ -155,6 +155,10 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
             Fitted estimator.
         """
         self._check_params()
+        # validate_data replaces the feature metadata, so if a later check fails, an
+        # earlier fit's coefficients must not be used with the new feature names.
+        if hasattr(self, "coef_"):
+            del self.coef_
         X, y = validate_data(
             self,
             X,
@@ -183,7 +187,11 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
         y_var = np.average((y - y_mean) ** 2, weights=sample_weight)
         if self.fit_intercept:
             X_offset = np.average(X, axis=0, weights=sample_weight)
+            # The mean of a constant column can be off by round-off; centre such
+            # columns to exactly zero, so that they are seen to be uninformative.
+            constant = np.all(X == X[0], axis=0)
             X -= X_offset
+            X[:, constant] = 0.0
             y -= y_mean
         else:
             X_offset = np.zeros(n_features)
