@@ -423,3 +423,12 @@ def test_large_constant_target_is_centred_exactly(weighted):
     assert est.intercept_ == y[0]
     assert est.coef_[0] == 0
     assert_allclose(est.alpha_, ref.alpha_)
+
+
+@pytest.mark.parametrize("prior", ["ARD", "Ridge"])
+def test_identical_columns_get_identical_coefficients(prior):
+    # A constant target gives an initial noise precision of 1 / eps.
+    X = np.column_stack([np.arange(1.0, 11.0)] * 2)
+    est = GroupARDRegression(prior=prior, fit_intercept=False).fit(X, np.ones(10))
+    assert est.coef_[0] != 0
+    assert_allclose(est.coef_[0], est.coef_[1], rtol=1e-8)

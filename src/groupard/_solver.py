@@ -17,7 +17,8 @@ matrix ``I + alpha Z'Z`` (primal form, size ``k``) or ``I + alpha Z Z'`` (dual
 form, size ``n``) has every eigenvalue at least 1, so its Cholesky factor is
 accurate while its condition number is moderate. The condition number is at most
 ``1 + t``, where ``t``, the largest eigenvalue of ``alpha Z'Z``, is bounded by its
-trace; it is estimated from the Cholesky factor only when that bound is large.
+trace. When that bound is large, the primal form is used only if a tighter bound
+on ``t`` is moderate, and the dual form only if the condition number is.
 
 With more features than samples the noise precision often becomes very large, and
 so does ``t``. Centring leaves one direction of the sample space (the constant
@@ -55,11 +56,14 @@ _RSS_CANCELLATION_RATIO = 1e-6
 _GAMMA_CANCELLATION = 1e-4
 
 # Limits above which the SVD-based computation replaces Cholesky. During
-# iterations the updates need only gamma, the mean and the residual, whose
-# relative errors are about eps times the condition number, so up to ~1e-6 is
-# accepted. For the returned covariance the limit applies to t, the largest
-# eigenvalue of alpha Z'Z: the relative error of the smallest posterior variances
-# is about eps * t, and at least half the significant digits must be kept.
+# iterations the updates need only gamma, the mean and the residual, and relative
+# errors up to ~1e-6 are accepted. In the primal form the residual y - X mu can
+# cancel down to about 1 / t of y, with t the largest eigenvalue of alpha Z'Z, so
+# the limit applies to t. The dual form computes the residual without
+# cancellation, so there the limit applies to the condition number. For the
+# returned covariance the limit applies to t: the relative error of the smallest
+# posterior variances is about eps * t, and at least half the significant digits
+# must be kept.
 _SVD_THRESHOLD_ITER = 1e-6 / _EPS
 _SVD_THRESHOLD_FINAL = 1.0 / np.sqrt(_EPS)
 
@@ -222,9 +226,7 @@ class _RowReduction:
         self.rss = float(outside @ outside)
 
 
-def _posterior_primal(
-    X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=None, max_cond=None
-):
+def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=None):
     """Posterior from a Cholesky factor of the k x k matrix I + alpha Z'Z."""
     k = idx.size
     s = 1.0 / np.sqrt(d)
@@ -233,7 +235,6 @@ def _posterior_primal(
     M = A.copy()
     M[np.diag_indices(k)] += 1.0
     L = cholesky(M, lower=True, check_finite=False)
-    _check_condition(M, L, max_cond)
     # M's eigenvalues are at least 1, so L has no zero pivot and dtrtri cannot fail.
     L_inv = dtrtri(L, lower=1)[0]
     xty = Xty[idx]
@@ -287,6 +288,7 @@ def _posterior_svd(Xa, y, d, alpha, need_sigma):
     wide = need_sigma and k > n
     U, sv, Vt_full = _svd(Z, full_matrices=wide)
     Vt = Vt_full[: sv.size]
+    sv = _zero_null_directions(Z, sv, Vt)
     t = alpha * sv**2
     f = 1.0 / (1.0 + t)  # eigenvalues of M^{-1} on the row space of Z
     Uty = U.T @ y
@@ -305,6 +307,25 @@ def _posterior_svd(Xa, y, d, alpha, need_sigma):
         f_full = np.concatenate([f, np.ones(k - sv.size)])
         factor = (np.sqrt(f_full)[:, None] * Vt_full) * s[None, :]  # Sigma = F'F
     return _Posterior(mu, gamma, float(logdet), float(resid @ resid), factor)
+
+
+def _zero_null_directions(Z, sv, Vt):
+    """Set singular values that are pure round-off to zero.
+
+    At a large noise precision ``alpha * sv`` would turn them into spurious
+    coefficients, for example for identical columns. ``v`` is a null direction if
+    every element of ``Z v`` is at round-off level relative to the terms summed in
+    it. A small singular value that comes from a small row or column is not.
+    """
+    rel = max(Z.shape) * _EPS
+    # || |Z| |v| || <= ||Z||_F, so only these singular values can qualify.
+    small = np.flatnonzero(sv <= rel * np.sqrt(np.sum(sv**2)))
+    if small.size:
+        V = Vt[small].T
+        null = np.all(np.abs(Z @ V) <= rel * (np.abs(Z) @ np.abs(V)), axis=0)
+        sv = sv.copy()
+        sv[small[null]] = 0.0
+    return sv
 
 
 def _svd(Z, full_matrices):
@@ -327,10 +348,7 @@ def _posterior(X, y, idx, d, alpha, Xty, yty, col_sq, cache, solver, need_sigma=
     try:
         if use_primal:
             gram = cache.get(X, idx)
-            test = {"bound": limit} if need_sigma else {"max_cond": limit}
-            return _posterior_primal(
-                X, y, idx, d, alpha, Xty, yty, gram, need_sigma, **test
-            )
+            return _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, limit)
         if not need_sigma:
             return _posterior_dual_reduced(
                 X, y, idx, d, alpha, col_sq, cache, limit, trace_bound

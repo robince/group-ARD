@@ -710,3 +710,39 @@ def test_complex_input_raises(which):
     data[which] = data[which] * 1j
     with pytest.raises(ValueError, match="[Cc]omplex"):
         fit_group_ard(data["X"], data["y"], np.arange(3))
+
+
+@pytest.mark.parametrize("solver", ["auto", "primal", "dual"])
+def test_residual_survives_extreme_noise_precision(solver):
+    # The residual 1 / (1 + 1e20) is far below the round-off of y - X @ mu.
+    res = fit_group_ard(
+        np.array([[1.0]]), np.array([1.0]), np.array([0]), alpha_init=1e20, alpha_1=1e-6,
+        alpha_2=0.0, max_iter=1, prune=False, solver=solver,
+    )
+    # gamma is 1 to round-off, so alpha = (1 - gamma + 2e-6) / rss = 2e-6 * 1e40.
+    assert_allclose(res.alpha, 2e34, rtol=1e-6)
+
+
+def _exact_duplicates(alpha):
+    x = np.arange(1.0, 11.0)
+    return np.column_stack([x, x]), np.ones(10), alpha
+
+
+@pytest.mark.parametrize("alpha", [1.0, 1e8, 4.5e15, 1e25])
+def test_svd_ignores_round_off_in_null_directions(alpha):
+    # By symmetry both columns get half the coefficient of a single column with
+    # prior variance 2.
+    X, y, alpha = _exact_duplicates(alpha)
+    x = X[:, 0]
+    post = solver_module._posterior_svd(X, y, np.ones(2), alpha, True)
+    expected = alpha * (x @ y) / (1.0 + 2.0 * alpha * (x @ x))
+    assert_allclose(post.mu, expected, rtol=1e-12)
+    t = 2.0 * alpha * (x @ x)
+    assert_allclose(post.gamma, 0.5 * t / (1.0 + t), rtol=1e-12)
+
+
+def test_svd_keeps_exact_small_directions():
+    # sv_2 / sv_1 is 1e-16, but the second row holds it without any round-off.
+    X = np.array([[1.0, 1.0], [1e-16, -1e-16]])
+    post = solver_module._posterior_svd(X, np.array([0.0, 1.0]), np.ones(2), 1e40, False)
+    assert_allclose(post.mu, [5e15, -5e15], rtol=1e-6)
