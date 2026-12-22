@@ -199,6 +199,14 @@ class GroupARDRegression(RegressorMixin, BaseEstimator):
             X *= sqrt_sw[:, None]
             y *= sqrt_sw
 
+        # As in scikit-learn, the noise starts at the variance of y. Without an
+        # intercept, that would be (almost) no noise for a constant target that the
+        # model may not fit at all, so then start from the mean square instead.
+        if not self.fit_intercept:
+            y_mean_sq = y_var + y_mean**2
+            if y_var < 1e-8 * y_mean_sq:
+                y_var = y_mean_sq
+
         result = fit_group_ard(
             X,
             y,

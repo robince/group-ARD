@@ -723,26 +723,46 @@ def test_residual_survives_extreme_noise_precision(solver):
     assert_allclose(res.alpha, 2e34, rtol=1e-6)
 
 
-def _exact_duplicates(alpha):
-    x = np.arange(1.0, 11.0)
-    return np.column_stack([x, x]), np.ones(10), alpha
-
-
-@pytest.mark.parametrize("alpha", [1.0, 1e8, 4.5e15, 1e25])
-def test_svd_ignores_round_off_in_null_directions(alpha):
-    # By symmetry both columns get half the coefficient of a single column with
-    # prior variance 2.
-    X, y, alpha = _exact_duplicates(alpha)
-    x = X[:, 0]
-    post = solver_module._posterior_svd(X, y, np.ones(2), alpha, True)
-    expected = alpha * (x @ y) / (1.0 + 2.0 * alpha * (x @ x))
-    assert_allclose(post.mu, expected, rtol=1e-12)
-    t = 2.0 * alpha * (x @ x)
-    assert_allclose(post.gamma, 0.5 * t / (1.0 + t), rtol=1e-12)
-
-
 def test_svd_keeps_exact_small_directions():
     # sv_2 / sv_1 is 1e-16, but the second row holds it without any round-off.
     X = np.array([[1.0, 1.0], [1e-16, -1e-16]])
     post = solver_module._posterior_svd(X, np.array([0.0, 1.0]), np.ones(2), 1e40, False)
     assert_allclose(post.mu, [5e15, -5e15], rtol=1e-6)
+
+
+def test_near_collinear_columns_keep_their_contrast():
+    # The columns differ by 1e-13, far more than round-off, and y is their contrast:
+    # with u, v = (w_1 +- w_2) / sqrt(2), E[v] = 1e6 * sqrt(2) up to 1 part in 1e7.
+    y = np.tile([-1.0, 1.0], 500)
+    X = np.column_stack([1 + 1e-13 * y, 1 - 1e-13 * y])
+    res = fit_group_ard(X, y, np.arange(2), alpha_init=1e16, max_iter=1)
+    assert_allclose(res.group_lambda, (0.5 + 2e-6) / 1e12, rtol=0.05)
+
+
+@pytest.mark.parametrize("solver", ["auto", "primal", "dual"])
+def test_noise_update_without_cancellation_when_interpolating(solver):
+    # t = 25e20, so 1 - gamma = 1 / (1 + t) = 4e-22 and rss = 1 / (1 + t)^2: the
+    # MacKay update is alpha = (1 / (1 + t)) / rss = 1 + t.
+    res = fit_group_ard(
+        np.array([[5.0, 0.0]]), np.array([1.0]), np.array([0, 1]), alpha_init=1e20,
+        alpha_1=0.0, alpha_2=0.0, prune=False, max_iter=1, solver=solver,
+    )
+    assert_allclose(res.alpha, 2.5e21, rtol=1e-6)
+
+
+@pytest.mark.parametrize("shape", [(40, 12), (12, 40)])
+@pytest.mark.parametrize("alpha", [1.0, 1e6])
+def test_resid_dof_is_rows_minus_sum_of_gamma(shape, alpha):
+    X, y = _centred_problem(*shape, seed=19)
+    idx, d = np.arange(shape[1]), np.exp(np.random.RandomState(20).randn(shape[1]))
+    col_sq = np.sum(X**2, axis=0)
+    cache = solver_module._ActiveCache()
+    posts = [
+        solver_module._posterior_primal(X, y, idx, d, alpha, X.T @ y, y @ y, X.T @ X, False),
+        solver_module._posterior_dual_reduced(X, y, idx, d, alpha, col_sq, cache, None, 0.0),
+        solver_module._posterior_svd(X, y, d, alpha, False),
+    ]
+    B = np.eye(shape[0]) + alpha * (X / d) @ X.T
+    for post in posts:
+        assert_allclose(post.resid_dof, np.trace(np.linalg.inv(B)), rtol=1e-7)
+        assert_allclose(post.resid_dof, shape[0] - post.gamma.sum(), rtol=1e-7)

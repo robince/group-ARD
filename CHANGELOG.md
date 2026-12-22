@@ -41,8 +41,10 @@ later. See `IMPLEMENTATION_PLAN.md` for the design and `REVIEW.md` and
 - Constant columns and targets are centred exactly even when their mean is not
   exact in floating point, and a failed refit no longer leaves the previous coefficients in use with
   new feature names.
-- Identical columns get identical coefficients; round-off in a rank-deficient
-  design could break the tie at a very large noise precision.
+- With `fit_intercept=False` and an (almost) constant target, the noise precision
+  starts from the mean square of `y` rather than from `1 / eps`, which amplified
+  round-off and could give identical columns different coefficients.
+- The noise update no longer loses accuracy when the fit nearly interpolates.
 - Inputs whose squares overflow float64 raise a clear error asking for
   rescaling, and groups of constant columns with `lambda_1=0` are removed with
   a warning instead of producing NaN or infinite precisions.

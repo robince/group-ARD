@@ -55,6 +55,10 @@ _RSS_CANCELLATION_RATIO = 1e-6
 # cancellation-free form gamma_j = [M^{-1} (M - I)]_jj instead.
 _GAMMA_CANCELLATION = 1e-4
 
+# In the dual form n - sum(gamma) loses accuracy below this fraction of n; it is
+# then computed as the trace of B^{-1}, which needs an extra triangular inverse.
+_DOF_CANCELLATION = 1e-4
+
 # Limits above which the SVD-based computation replaces Cholesky. During
 # iterations the updates need only gamma, the mean and the residual, and relative
 # errors up to ~1e-6 are accepted. In the primal form the residual y - X mu can
@@ -167,6 +171,9 @@ class _Posterior:
     gamma: np.ndarray  # 1 - d_j * Sigma_jj, the effective degrees of freedom
     logdet_sigma: float
     rss: float
+    # Number of rows minus sum(gamma), computed without cancellation: it is much
+    # smaller than either when the fit nearly interpolates.
+    resid_dof: float
     sigma_factor: np.ndarray | None = None  # F with Sigma = F'F
 
 
@@ -241,7 +248,9 @@ def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=Non
     mu = alpha * s * cho_solve((L, True), s * xty, check_finite=False)
     # gamma_j = 1 - d_j Sigma_jj = 1 - [M^{-1}]_jj = [M^{-1} A]_jj. The first form
     # is cheap; the second avoids cancellation for columns carrying little signal.
-    gamma = 1.0 - np.einsum("ij,ij->j", L_inv, L_inv)
+    diag_inv = np.einsum("ij,ij->j", L_inv, L_inv)
+    gamma = 1.0 - diag_inv
+    resid_dof = X.shape[0] - k + diag_inv.sum()
     weak = np.flatnonzero(np.diag(A) < _GAMMA_CANCELLATION)
     if weak.size:
         gamma[weak] = np.einsum("ij,ij->j", L_inv[:, weak], L_inv @ A[:, weak])
@@ -251,7 +260,7 @@ def _posterior_primal(X, y, idx, d, alpha, Xty, yty, gram, need_sigma, bound=Non
         resid = y - X[:, idx] @ mu
         rss = resid @ resid
     factor = L_inv * s[None, :] if need_sigma else None  # Sigma = F'F
-    return _Posterior(mu, gamma, float(logdet), float(rss), factor)
+    return _Posterior(mu, gamma, float(logdet), float(rss), float(resid_dof), factor)
 
 
 def _posterior_dual(Xa, y, d, alpha, max_cond=None):
@@ -272,8 +281,11 @@ def _posterior_dual(Xa, y, d, alpha, max_cond=None):
     mu = alpha * s * (Z.T @ resid)
     # By Woodbury, 1 - d_j Sigma_jj = alpha ||R^{-1} z_j||^2, with no cancellation.
     gamma = alpha * np.einsum("ij,ij->j", W, W)
+    resid_dof = n - gamma.sum()
+    if resid_dof < _DOF_CANCELLATION * n:
+        resid_dof = np.sum(dtrtri(R, lower=1)[0] ** 2)  # the trace of B^{-1}
     logdet = -np.sum(np.log(d)) - 2.0 * np.sum(np.log(np.diag(R)))
-    return _Posterior(mu, gamma, float(logdet), float(resid @ resid))
+    return _Posterior(mu, gamma, float(logdet), float(resid @ resid), float(resid_dof))
 
 
 def _posterior_svd(Xa, y, d, alpha, need_sigma):
@@ -288,12 +300,12 @@ def _posterior_svd(Xa, y, d, alpha, need_sigma):
     wide = need_sigma and k > n
     U, sv, Vt_full = _svd(Z, full_matrices=wide)
     Vt = Vt_full[: sv.size]
-    sv = _zero_null_directions(Z, sv, Vt)
     t = alpha * sv**2
     f = 1.0 / (1.0 + t)  # eigenvalues of M^{-1} on the row space of Z
     Uty = U.T @ y
     mu = alpha * s * (Vt.T @ (sv * f * Uty))
     gamma = (t * f) @ Vt**2
+    resid_dof = n - sv.size + f.sum()
     logdet = -np.sum(np.log(d)) - np.sum(np.log1p(t))
     # y - X mu = (I - U U') y + U diag(f) U'y; the first term vanishes when U
     # spans the sample space, and is then omitted to avoid round-off.
@@ -306,26 +318,9 @@ def _posterior_svd(Xa, y, d, alpha, need_sigma):
         # the null-space part is accurate and Sigma is PSD.
         f_full = np.concatenate([f, np.ones(k - sv.size)])
         factor = (np.sqrt(f_full)[:, None] * Vt_full) * s[None, :]  # Sigma = F'F
-    return _Posterior(mu, gamma, float(logdet), float(resid @ resid), factor)
-
-
-def _zero_null_directions(Z, sv, Vt):
-    """Set singular values that are pure round-off to zero.
-
-    At a large noise precision ``alpha * sv`` would turn them into spurious
-    coefficients, for example for identical columns. ``v`` is a null direction if
-    every element of ``Z v`` is at round-off level relative to the terms summed in
-    it. A small singular value that comes from a small row or column is not.
-    """
-    rel = max(Z.shape) * _EPS
-    # || |Z| |v| || <= ||Z||_F, so only these singular values can qualify.
-    small = np.flatnonzero(sv <= rel * np.sqrt(np.sum(sv**2)))
-    if small.size:
-        V = Vt[small].T
-        null = np.all(np.abs(Z @ V) <= rel * (np.abs(Z) @ np.abs(V)), axis=0)
-        sv = sv.copy()
-        sv[small[null]] = 0.0
-    return sv
+    return _Posterior(
+        mu, gamma, float(logdet), float(resid @ resid), float(resid_dof), factor
+    )
 
 
 def _svd(Z, full_matrices):
@@ -375,6 +370,7 @@ def _posterior_dual_reduced(X, y, idx, d, alpha, col_sq, cache, limit, trace_bou
     if not dropped_mean <= _MAX_DROPPED * np.sqrt(np.sum(d * post.mu**2)):
         raise _IllConditioned
     post.rss += rows.rss
+    post.resid_dof += X.shape[0] - rows.X.shape[0]
     return post
 
 
@@ -581,7 +577,8 @@ def fit_group_ard(
         new_lambda[ratio] = numer[ratio] / denom[ratio]
         group_lambda[present] = new_lambda[present]
 
-        alpha_numer = n_eff - gamma.sum() + 2.0 * alpha_1
+        # n_eff - sum(gamma), without cancellation when the fit nearly interpolates.
+        alpha_numer = (n_eff - n_samples) + post.resid_dof + 2.0 * alpha_1
         if alpha_numer > 0:
             alpha_new = alpha_numer / (post.rss + 2.0 * alpha_2)
         else:
@@ -645,7 +642,7 @@ def fit_group_ard(
                 "The noise precision diverged (y is identically zero); use alpha_2 > 0."
             )
         d = np.zeros(0)
-        post = _Posterior(np.zeros(0), np.zeros(0), 0.0, yty, None)
+        post = _Posterior(np.zeros(0), np.zeros(0), 0.0, yty, float(n_samples), None)
         sigma = np.zeros((0, 0))
         sigma_factor = np.zeros((0, 0))
     if scores is not None:

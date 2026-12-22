@@ -426,9 +426,15 @@ def test_large_constant_target_is_centred_exactly(weighted):
 
 
 @pytest.mark.parametrize("prior", ["ARD", "Ridge"])
-def test_identical_columns_get_identical_coefficients(prior):
-    # A constant target gives an initial noise precision of 1 / eps.
-    X = np.column_stack([np.arange(1.0, 11.0)] * 2)
-    est = GroupARDRegression(prior=prior, fit_intercept=False).fit(X, np.ones(10))
-    assert est.coef_[0] != 0
-    assert_allclose(est.coef_[0], est.coef_[1], rtol=1e-8)
+@pytest.mark.parametrize("jitter", [0.0, 1e-9])
+def test_constant_target_without_intercept_starts_from_its_mean_square(prior, jitter):
+    # Starting from var(y) = 0 would amplify round-off in the null direction of the
+    # duplicated columns, so that their coefficients differ.
+    y = np.ones(10) + jitter * np.random.RandomState(0).randn(10)
+    x = np.arange(1.0, 11.0)
+    sparse = np.zeros(10)
+    sparse[3] = 1.0
+    for X in (np.column_stack([x, x]), np.column_stack([x, x, sparse])):
+        est = GroupARDRegression(prior=prior, fit_intercept=False).fit(X, y)
+        assert est.coef_[0] != 0
+        assert_allclose(est.coef_[0], est.coef_[1], rtol=1e-8)
