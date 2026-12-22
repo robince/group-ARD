@@ -53,18 +53,24 @@ later. See `IMPLEMENTATION_PLAN.md` for the design and `REVIEW.md` and
 - `fit_group_ard`, a NumPy/SciPy solver with `GroupARDResult` and a per-iteration
   `callback`.
 - Parameter validation.
+- Examples in the format of scikit-learn's gallery (`examples/plot_*.py`), and
+  `scripts/render_examples.py` to save their figures.
 
 ### Performance
 
 - The Gram matrix is computed once, the group updates are vectorised, and the
   posterior uses a feature-space or sample-space factorisation, whichever is
-  smaller. On the benchmark cases in the README, fits are 22 to 230 times
+  smaller. On the benchmark cases in the README, fits are 24 to 260 times
   faster, and problems with many more features than samples no longer need a
   features × features matrix during iterations.
+- Fits with more features than samples no longer run an SVD at every iteration
+  when they nearly interpolate the data. Centring leaves one empty direction in
+  the sample space, which made the matrix look badly conditioned; it is now
+  rotated out. A fit with 200 samples and 1000 features went from 3.7 s to 0.4 s.
 
 ### Packaging
 
 - Requires scikit-learn 1.6 or later (previously 1.7.2), and declares NumPy
   (1.22.4 or later) and SciPy (1.9 or later; 1.8 crashes inside its bundled
-  OpenBLAS on Apple Silicon) directly. CI tests scikit-learn 1.6.1 to 1.9.1, the minimum dependency
+  OpenBLAS on Apple Silicon) directly. CI tests scikit-learn 1.6.1 to 1.10.0, the minimum dependency
   versions, the built wheel, and scikit-learn pre-releases weekly.

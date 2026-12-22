@@ -56,6 +56,39 @@ y_mean, y_std = model.predict(X[:5], return_std=True)
 each feature gets its own group, which is ARD. `prior="Ridge"` and `prior="ARD"`
 give the two limiting cases directly.
 
+## Examples
+
+These follow the format of scikit-learn's example gallery, and use its datasets.
+
+**[Comparing Linear Bayesian Regressors with groups](examples/plot_group_ard.py)**
+extends scikit-learn's example of the same name to grouped features. When whole
+groups are informative or not, sharing one precision per group removes most of
+the noise that `ARDRegression` leaves (coefficient RMSE 0.52, against 0.90 for
+`ARDRegression` and 2.83 for `BayesianRidge`).
+
+![Coefficients of the linear models](plots/plot_group_ard_1.png)
+
+**[Selecting variables in an additive model](examples/plot_group_ard_splines.py)**
+expands each variable of the Friedman #1 problem into splines, so that each
+variable is a group.
+
+![Estimated effect of each variable](plots/plot_group_ard_splines_2.png)
+
+Group ARD is the most accurate of the four models from 100 samples on. With 50
+samples for 140 features `LassoCV` is better, and the 95% intervals of both ARD
+models are much too narrow (see [What the prior assumes](#what-the-prior-assumes)).
+
+![Accuracy and calibration by sample size](plots/plot_group_ard_splines_3.png)
+
+**[Diabetes dataset with splines](examples/plot_group_ard_diabetes.py)** is a real
+dataset on which Group ARD, `ARDRegression` and `BayesianRidge` predict about
+equally well.
+
+**[Fit time](examples/plot_group_ard_timing.py)** compares the time to fit with
+scikit-learn's estimators.
+
+![Fit time by number of features](plots/plot_group_ard_timing_1.png)
+
 ## The model
 
 With `g(j)` the group of feature `j`:
@@ -145,6 +178,8 @@ differences in implementation and output:
   such case, checked against 40-digit arithmetic during development (not part of
   the test suite), `ARDRegression` was 6e-6 from the exact posterior mean at its
   own hyperparameters and this package 1.5e-14.
+  When the fit nearly interpolates the data, these errors can grow until the two take different paths and stop at different
+  solutions.
 - **Edge cases.** When every group is pruned, `alpha_` is set to its optimum for
   the empty model; `ARDRegression` keeps its last update.
 
@@ -155,6 +190,14 @@ differences in implementation and output:
   the groups that were kept. They do not include uncertainty about the
   hyperparameters or about which groups belong in the model. The predictive
   standard deviation also leaves out the uncertainty of the intercept.
+- **With more features than samples, check calibration.** The evidence can then be
+  highest when the model fits the training data almost exactly. The estimated
+  noise falls towards the limit set by `alpha_2`, and the predictive intervals can
+  be far too narrow. This also happens with `ARDRegression`, and `alpha_` is then
+  not an estimate of the noise.
+- **A higher maximised evidence does not mean better groups.** Splitting a group
+  can only increase the maximum, so the maximum for ARD is at least as high as for
+  Group ARD. Use cross-validation to compare groupings.
 - **Scaling defines the prior.** All features in a group share one prior variance
   for their coefficients, so they should be on comparable scales. Standardise
   inside cross-validation (as in the quick start), or, for scientific basis
@@ -197,8 +240,10 @@ factors whichever is smaller: a matrix the size of the active features (primal
 form), or one the size of the sample (dual, Woodbury form). Forcing
 `solver="primal"` on a wide design forms a features × features matrix. The
 matrix is rescaled by the prior precisions so that all its eigenvalues are at
-least 1. When even that is badly conditioned, it switches to an SVD that keeps
-the identity term exact. The posterior covariance is also returned as a factor,
+least 1. If it is badly conditioned in the dual form, directions of the sample
+space in which `X` is zero, such as the one that centring removes, are first
+rotated out; if that is not enough, the solver switches to an SVD that keeps the
+identity term exact. The posterior covariance is also returned as a factor,
 which `predict(return_std=True)` uses so that predictive variances stay accurate
 when posterior variances span many orders of magnitude. The iterations never form
 a features × features matrix when there are more features than samples, but the
@@ -212,18 +257,19 @@ default BLAS threads), from
 
 | samples × features (groups) | 0.1.0 | 0.2.0 | speed-up |
 |---|---|---|---|
-| 300 × 600 (60) | 4.72 s | 0.117 s | 40× |
-| 200 × 1500 (100) | 17.7 s | 0.077 s | 230× |
-| 2000 × 400 (40) | 0.590 s | 0.027 s | 22× |
-| 500 × 20000 (2000) | not run: needs a 3.2 GB matrix | 0.632 s | |
+| 300 × 600 (60) | 4.72 s | 0.104 s | 45× |
+| 200 × 1500 (100) | 17.7 s | 0.067 s | 260× |
+| 2000 × 400 (40) | 0.590 s | 0.025 s | 24× |
+| 500 × 20000 (2000) | not run: needs a 3.2 GB matrix | 0.656 s | |
 
 ## Development
 
 ```sh
 uv sync                                   # environment with dev tools
 uv run pytest -q                          # tests
-scripts/test-matrix.sh                    # tests on scikit-learn 1.6.1 to 1.9.1
-uv run python examples/synthetic_groups.py   # regenerate plots/
+scripts/test-matrix.sh                    # tests on scikit-learn 1.6.1 to 1.10.0
+uv run python examples/synthetic_groups.py   # regenerate the figure at the top
+uv run python scripts/render_examples.py  # regenerate the example figures
 uv run python benchmarks/bench_fit.py     # timings (--check: estimator vs solver)
 ```
 

@@ -3,7 +3,7 @@
 ## Project Structure & Module Organization
 - Package: `src/groupard/`. `_solver.py` holds the NumPy/SciPy solver (`fit_group_ard`, no sklearn imports); `groupard.py` holds the sklearn estimator `GroupARDRegression`, which uses only public sklearn APIs.
 - Tests: `tests/` (solver, estimator, sklearn parity, sklearn checks, invariances, regressions, examples).
-- Examples: `examples/` (`synthetic_groups.py` regenerates `plots/*.png`; `diabetes_*.py`). Run from the repo root.
+- Examples: `examples/`. `plot_*.py` are in sphinx-gallery format; `scripts/render_examples.py` runs them and saves `plots/plot_*.png`. `synthetic_groups.py` regenerates `plots/ard.png` and `plots/group-ard.png`; `diabetes_*.py` print tables. Run from the repo root.
 - Benchmarks: `benchmarks/bench_fit.py` (not run in CI).
 - Config: `pyproject.toml` (Python >= 3.10, scikit-learn >= 1.6), `uv.lock` (managed with `uv`); CI in `.github/workflows/ci.yml`.
 
