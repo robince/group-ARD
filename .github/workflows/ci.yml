@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly run against scikit-learn pre-releases.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: py${{ matrix.python }} / sklearn ${{ matrix.sklearn }}${{ matrix.resolution == 'lowest-direct' && ' (lowest deps)' || '' }}
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.10", sklearn: "1.6.1", resolution: "highest" }
+          - { python: "3.10", sklearn: "1.6.1", resolution: "lowest-direct" }
+          - { python: "3.11", sklearn: "1.7.2", resolution: "highest" }
+          - { python: "3.12", sklearn: "1.8.0", resolution: "highest" }
+          - { python: "3.13", sklearn: "1.9.1", resolution: "highest" }
+          - { python: "3.14", sklearn: "1.10.0", resolution: "highest" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install
+        run: |
+          uv venv --python ${{ matrix.python }}
+          # -r pyproject.toml makes the package's own dependencies direct
+          # requirements, so lowest-direct also tests their minimum versions.
+          uv pip install --resolution ${{ matrix.resolution }} -e . -r pyproject.toml \
+            "scikit-learn==${{ matrix.sklearn }}" "pytest>=8.4.2" "pandas>=2.3.3" "matplotlib>=3.8"
+      - name: Test
+        env:
+          MPLBACKEND: Agg
+        run: uv run --no-sync pytest -q
+
+  package:
+    name: build and install the wheel
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Build
+        run: uv build
+      - name: Install the wheel and import it outside the checkout
+        run: |
+          uv venv --python 3.12 /tmp/wheel-env
+          VIRTUAL_ENV=/tmp/wheel-env uv pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-env/bin/python -c "
+          from importlib.metadata import version
+          import groupard
+          from groupard import GroupARDRegression, GroupARDResult, IterationState, fit_group_ard
+          assert version('group-ard') == '0.2.0', version('group-ard')
+          assert 'site-packages' in groupard.__file__, groupard.__file__
+          import numpy as np
+          X = np.random.RandomState(0).randn(20, 4)
+          GroupARDRegression().fit(X, X[:, 0])
+          print('ok', groupard.__file__)
+          "
+
+  prerelease:
+    name: sklearn pre-release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: "3.x"
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install
+        run: |
+          uv venv --python "${{ steps.python.outputs.python-path }}"
+          uv pip install --prerelease allow -e . scikit-learn "pytest>=8.4.2" "pandas>=2.3.3" "matplotlib>=3.8"
+      - name: Test
+        env:
+          MPLBACKEND: Agg
+        run: uv run --no-sync pytest -q
