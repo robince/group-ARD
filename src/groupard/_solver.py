@@ -40,7 +40,7 @@ from typing import Callable, Literal
 
 import numpy as np
 from scipy.linalg import LinAlgError, cho_solve, cholesky, solve_triangular, svd
-from scipy.linalg.lapack import dpocon, dtrtri
+from scipy.linalg.lapack import dtrtri
 
 __all__ = ["GroupARDResult", "IterationState", "fit_group_ard"]
 
@@ -154,15 +154,17 @@ def _check_bound(A, bound):
         raise _IllConditioned
 
 
-def _check_condition(M, L, max_cond):
-    """Raise _IllConditioned if M = L L' has a condition number above ``max_cond``.
+def _check_condition(M, L_inv, max_cond):
+    """Raise _IllConditioned if M may have a condition number above ``max_cond``.
 
-    Uses LAPACK's O(m^2) estimate in the 1-norm.
+    ``L_inv`` is the inverse of M's Cholesky factor. The bound uses ||M||_2 <=
+    ||M||_1 and ||M^{-1}||_2 = ||L^{-1}||_2^2 <= ||L^{-1}||_1 ||L^{-1}||_inf.
+    LAPACK's estimator (dpocon) is avoided: it crashed on Linux with SciPy 1.9.0.
     """
-    if max_cond is not None:
-        rcond, info = dpocon(L, np.abs(M).sum(axis=0).max(), uplo="L")
-        if info != 0 or not rcond * max_cond >= 1.0:
-            raise _IllConditioned
+    abs_inv = np.abs(L_inv)
+    inv_norm = abs_inv.sum(axis=0).max() * abs_inv.sum(axis=1).max()
+    if not np.abs(M).sum(axis=0).max() * inv_norm <= max_cond:
+        raise _IllConditioned
 
 
 @dataclass
@@ -277,7 +279,10 @@ def _posterior_dual(Xa, y, d, alpha, max_cond=None):
     B = alpha * (Z @ Z.T)
     B[np.diag_indices(n)] += 1.0
     R = cholesky(B, lower=True, check_finite=False)
-    _check_condition(B, R, max_cond)
+    R_inv = None
+    if max_cond is not None:
+        R_inv = dtrtri(R, lower=1)[0]
+        _check_condition(B, R_inv, max_cond)
     W = solve_triangular(R, Z, lower=True, check_finite=False)
     resid = cho_solve((R, True), y, check_finite=False)  # B^{-1} y = y - X mu
     mu = alpha * s * (Z.T @ resid)
@@ -285,7 +290,9 @@ def _posterior_dual(Xa, y, d, alpha, max_cond=None):
     gamma = alpha * np.einsum("ij,ij->j", W, W)
     resid_dof = n - gamma.sum()
     if resid_dof < _DOF_CANCELLATION * n:
-        resid_dof = np.sum(dtrtri(R, lower=1)[0] ** 2)  # the trace of B^{-1}
+        if R_inv is None:
+            R_inv = dtrtri(R, lower=1)[0]
+        resid_dof = np.sum(R_inv**2)  # the trace of B^{-1}
     logdet = -np.sum(np.log(d)) - 2.0 * np.sum(np.log(np.diag(R)))
     return _Posterior(mu, gamma, float(logdet), float(resid @ resid), float(resid_dof))
 
