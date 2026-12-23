@@ -276,6 +276,13 @@ uv run python benchmarks/bench_fit.py     # timings (--check: estimator vs solve
 
 See [`CHANGELOG.md`](CHANGELOG.md) for changes.
 
+## Acknowledgements
+
+This project is a fork of [mobeets/group-ARD](https://github.com/mobeets/group-ARD)
+by Jay H ([mobeets](https://github.com/mobeets)), who wrote the original Group ARD
+implementation, its description and the first synthetic example. Version 0.2.0
+rewrote the code, but the idea for the package and its starting point are theirs.
+
 ## References
 
 1. Tipping, M. E. (2001). Sparse Bayesian learning and the relevance vector
