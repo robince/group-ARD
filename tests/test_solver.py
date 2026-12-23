@@ -203,7 +203,7 @@ def test_converged_solution_is_stationary():
 
 
 def test_badly_scaled_columns_are_scale_equivariant():
-    # A rank-truncating pseudo-inverse dropped the small-scale column (C7).
+    # A rank-truncating pseudo-inverse dropped the small-scale column.
     rng = np.random.RandomState(5)
     X = rng.randn(100, 3)
     y = X @ np.array([1.0, -1.0, 0.5]) + 0.1 * rng.randn(100)

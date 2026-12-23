@@ -274,9 +274,7 @@ uv run python scripts/render_examples.py  # regenerate the example figures
 uv run python benchmarks/bench_fit.py     # timings (--check: estimator vs solver)
 ```
 
-See [`CHANGELOG.md`](CHANGELOG.md) for changes, and
-[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) for the design of 0.2.0 and
-possible extensions.
+See [`CHANGELOG.md`](CHANGELOG.md) for changes.
 
 ## References
 

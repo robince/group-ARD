@@ -3,8 +3,7 @@
 ## 0.2.0
 
 A rewrite for correctness, speed and compatibility with scikit-learn 1.6 and
-later. See `IMPLEMENTATION_PLAN.md` for the design and `REVIEW.md` and
-`CODEX_REVIEW.md` for the reviews it addresses.
+later.
 
 ### Breaking changes
 

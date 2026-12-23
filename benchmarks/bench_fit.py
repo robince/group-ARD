@@ -1,7 +1,7 @@
 """Time Group ARD fits on synthetic problems.
 
 Run from the repository root: ``uv run python benchmarks/bench_fit.py``.
-Not part of the test suite. The cases match IMPLEMENTATION_PLAN.md.
+Not part of the test suite.
 
 To compare with another version of the package, extract its source and pass
 the directory that contains its ``groupard`` package, for example for 0.1.0::

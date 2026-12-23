@@ -286,7 +286,7 @@ def test_overflowing_input_raises_clear_error():
 
 @pytest.mark.parametrize("name", ["alpha_init", "alpha_threshold"])
 def test_old_parameter_names_are_rejected(name):
-    # D3: renamed outright, so old calls fail loudly; in particular alpha_init
+    # Renamed outright, so old calls fail loudly; in particular alpha_init
     # must never silently mean the noise precision.
     with pytest.raises(TypeError):
         GroupARDRegression(**{name: 1.0})
